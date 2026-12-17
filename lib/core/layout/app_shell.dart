@@ -451,7 +451,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (!mounted) return;
       // A late socket delivery may describe an already removed connection.
       // Fetch its current badge count instead of replaying an old count.
-      if (envelope.isConnectionNotice) {
+      if (envelope.requiresSourceRefresh) {
         _scheduleNotificationRefresh();
         return;
       }
@@ -467,6 +467,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           }
           return;
         case 'friendship.changed':
+        case 'social.relationship.changed':
         case 'notification.invalidated':
         case 'notification.updated':
         case 'notification.read':
@@ -614,7 +615,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       final isVenueCtx = hasRejectedClaim
           ? true
           : lastContext == 'VENUE' && hasVenueContext;
-      if (!isVenueCtx && context.personalSetupIncomplete &&
+      if (!isVenueCtx &&
+          context.personalSetupIncomplete &&
           (context.hasPersonalProfile || lastContext == 'PERSONAL')) {
         // Also protect direct shell entry (e.g. restored routes/deep links).
         Navigator.of(this.context).pushReplacementNamed(AuthRoutes.authGate);
@@ -827,7 +829,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final colors = theme.colorScheme;
 
     final activeVenues = _memberVenues.where((v) => v.isActive).toList();
-    final pendingVenues = _memberVenues.where((v) => v.isPending || v.isRegistrationDraft).toList();
+    final pendingVenues = _memberVenues
+        .where((v) => v.isPending || v.isRegistrationDraft)
+        .toList();
 
     showModalBottomSheet(
       context: context,
@@ -944,7 +948,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                                   borderRadius: BorderRadius.circular(20),
                                 ),
                                 child: Text(
-                                  venue.isRegistrationDraft ? 'Documents needed' : 'Pending',
+                                  venue.isRegistrationDraft
+                                      ? 'Documents needed'
+                                      : 'Pending',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
@@ -1044,8 +1050,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                           : _personalAccountLabel,
                       style: TextStyle(color: colors.onSurface),
                     ),
-                    subtitle: _isVenueContext && _hasPersonalProfile &&
-                            MeContextModel.fromMe(_avatarMe ?? {}).personalSetupIncomplete
+                    subtitle:
+                        _isVenueContext &&
+                            _hasPersonalProfile &&
+                            MeContextModel.fromMe(
+                              _avatarMe ?? {},
+                            ).personalSetupIncomplete
                         ? const Text('Finish setup')
                         : null,
                     trailing: !_isVenueContext

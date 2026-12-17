@@ -1,5 +1,8 @@
 import 'package:kmstry_frontend/core/network/api_client.dart';
 import 'package:kmstry_frontend/core/storage/secure_storage.dart';
+import 'package:kmstry_frontend/core/network/request_session.dart';
+import 'package:kmstry_frontend/features/auth/data/auth_repository.dart';
+import 'social_notification.dart';
 import 'package:kmstry_frontend/features/notifications/data/notification_model.dart';
 
 typedef ConnectionNoticeTarget = ({
@@ -9,9 +12,36 @@ typedef ConnectionNoticeTarget = ({
 });
 
 class NotificationRepository {
-  final ApiClient _api = ApiClient();
+  NotificationRepository({
+    ApiClient? api,
+    Future<String?> Function()? tokenProvider,
+  }) : _api = api ?? ApiClient(),
+       _tokenProvider = tokenProvider ?? SecureStorage.getAccessToken;
+  final ApiClient _api;
+  final Future<String?> Function() _tokenProvider;
+  Object get scope =>
+      (SecureStorage.sessionRevision, AuthRepository.contextRevision);
 
-  Future<String?> _token() => SecureStorage.getAccessToken();
+  Future<String?> _token() => _tokenProvider();
+
+  Future<SocialNoticeResolution?> resolveSocialNotice(
+    SocialNoticeRef reference,
+  ) async {
+    final startedScope = scope;
+    final token = await _token();
+    if (scope != startedScope) throw RequestSessionChanged();
+    if (token == null) throw StateError('Not authenticated');
+    final path = Uri(
+      pathSegments: ['', 'social', 'notifications', reference.id],
+      queryParameters: {'version': reference.version},
+    );
+    final response = await _api.get(
+      path.toString(),
+      headers: {'Authorization': 'Bearer $token'},
+    );
+    if (scope != startedScope) throw RequestSessionChanged();
+    return SocialNoticeResolution.parse(response, reference);
+  }
 
   Future<ConnectionNoticeTarget?> resolveConnectionNotice(
     String id, {

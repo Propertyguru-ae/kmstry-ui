@@ -98,16 +98,18 @@ class ActiveCheckinService {
         _activeUserId == normalizedUserId;
   }
 
-  void clear() {
+  /// A confirmed checkout must also notify retained pages which loaded their
+  /// own check-in while this cache was empty. Ordinary syncs stay idempotent.
+  void clear({bool notifyIfEmpty = false}) {
     final changed = _activeCheckinId != null;
-    if (changed) _identityRevision++;
+    if (changed || notifyIfEmpty) _identityRevision++;
     _activeCheckinId = null;
     _activeVenueId = null;
     _activeUserId = null;
     _featuredAvatarUrl = null;
     _featuredMediaId = null;
     _featuredReference = null;
-    if (changed) changes.value++;
+    if (changed || notifyIfEmpty) changes.value++;
   }
 
   /// Check-in medyası/avatarı yüklendikten sonra dinleyicileri (navbar) tekrar

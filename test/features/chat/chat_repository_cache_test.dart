@@ -59,6 +59,35 @@ void main() {
   });
   Future<void> tick() => Future<void>.delayed(Duration.zero);
 
+  test(
+    'an older temporary response cannot overwrite a newer read-only snapshot',
+    () async {
+      final older = repo.getChat('chat');
+      await tick();
+      final newer = repo.getChat('chat');
+      await tick();
+      api.gets[1].complete({
+        ...page('latest', 5),
+        'chat_access': 'read_only',
+        'can_send_messages': false,
+        'chat_expires_at': null,
+      });
+      await newer;
+      api.gets[0].complete({
+        ...page('old', 1),
+        'chat_access': 'temporary',
+        'can_send_messages': true,
+        'chat_expires_at': DateTime.now()
+            .add(const Duration(hours: 1))
+            .toUtc()
+            .toIso8601String(),
+      });
+      expect((await older).canSendMessages, false);
+      expect(repo.cachedChat('chat')!.canSendMessages, false);
+      expect(repo.cachedChat('chat')!.messages.single.id, 'latest');
+    },
+  );
+
   test('older pagination page never replaces latest reopen snapshot', () async {
     final latest = repo.getChat('chat');
     await tick();
@@ -70,6 +99,29 @@ void main() {
     expect((await older).messages.single.id, 'older');
     expect(repo.cachedChat('chat')!.messages.single.id, 'latest');
   });
+
+  test(
+    'missing new access cannot downgrade the cache and unlock a reopened chat',
+    () async {
+      final initial = repo.getChat('chat');
+      await tick();
+      api.gets.last.complete({
+        ...page('history', 1),
+        'chat_access': 'read_only',
+        'chat_expires_at': null,
+        'can_send_messages': false,
+      });
+      await initial;
+      for (var i = 0; i < 2; i++) {
+        final refresh = repo.getChat('chat');
+        await tick();
+        api.gets.last.complete(page('history', 1));
+        expect((await refresh).permitsSendingAt(DateTime.now()), false);
+        expect(repo.cachedChat('chat')!.access.isNew, true);
+        expect(repo.cachedChat('chat')!.messages.single.id, 'history');
+      }
+    },
+  );
 
   test(
     'send updates shared detail even without a mounted conversation',

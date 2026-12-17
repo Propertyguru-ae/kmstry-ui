@@ -1,8 +1,12 @@
 import '../../../core/media/media_reference.dart';
+import '../../people/data/social_relationship.dart';
+import 'chat_access_snapshot.dart';
 
 /// Model for GET /chats list item.
 /// Backend returns user1 + user2 (Prisma include); "other" is the one that isn't current user.
 class ChatListItem {
+  final SocialRelationshipRead socialRelationship;
+  final ChatAccessSnapshot access;
   final String id;
   final DateTime? lastMessageAt;
   final int unreadCount;
@@ -17,6 +21,8 @@ class ChatListItem {
   final bool canSendMessages;
 
   ChatListItem({
+    this.socialRelationship = const SocialRelationshipRead.missing(),
+    this.access = const ChatAccessSnapshot.legacy(),
     required this.id,
     this.lastMessageAt,
     this.unreadCount = 0,
@@ -27,6 +33,9 @@ class ChatListItem {
     this.isBlocked = false,
     this.canSendMessages = true,
   });
+
+  bool permitsSendingAt(DateTime now) =>
+      !isBlocked && canSendMessages && access.permitsSendingAt(now);
 
   /// The other participant (for display). Prefer [otherUser]; else derive from user1/user2 by [currentUserId].
   ChatListItemUser? getDisplayUser(String? currentUserId) {
@@ -64,12 +73,22 @@ class ChatListItem {
     final u2 = parseUser(json['user2']);
     final otherUserRaw = json['other_user'] ?? json['otherUser'];
     final other = parseUser(otherUserRaw);
+    final socialRelationship = SocialRelationshipRead.fromPayload(
+      json,
+      surface: RelationshipSurface.chat,
+      targetUserId: other?.id,
+    );
     final isBlocked =
         json['is_blocked'] as bool? ?? json['isBlocked'] as bool? ?? false;
 
     final canSend =
         !isBlocked &&
-        (json['can_send_messages'] as bool? ??
+        json['blocked_by_me'] != true &&
+        json['blocked_me'] != true &&
+        json['other_user_unavailable'] != true &&
+        ((json['can_send_messages'] is bool
+                ? json['can_send_messages'] as bool
+                : null) ??
             json['is_active'] as bool? ??
             true);
 
@@ -79,6 +98,8 @@ class ChatListItem {
         final first = participants.first;
         if (first is Map<String, dynamic>) {
           return ChatListItem(
+            access: ChatAccessSnapshot.fromPayload(json, socialRelationship),
+            socialRelationship: socialRelationship,
             id: json['id'] as String,
             lastMessageAt: parseLastMessageAt(lastMessageAtRaw),
             unreadCount: (unreadCountRaw is int)
@@ -96,6 +117,8 @@ class ChatListItem {
     }
 
     return ChatListItem(
+      access: ChatAccessSnapshot.fromPayload(json, socialRelationship),
+      socialRelationship: socialRelationship,
       id: json['id'] as String,
       lastMessageAt: parseLastMessageAt(lastMessageAtRaw),
       unreadCount: (unreadCountRaw is int)

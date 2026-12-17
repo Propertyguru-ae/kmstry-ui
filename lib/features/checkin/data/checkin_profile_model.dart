@@ -1,6 +1,7 @@
 import '../../../core/media/media_reference.dart';
 import '../../../core/models/public_age.dart';
 import '../../media/media_text_overlay.dart';
+import '../../people/data/social_relationship.dart';
 
 enum MediaType { photo, video }
 
@@ -83,6 +84,7 @@ class CheckinProfileMedia {
 }
 
 class CheckinProfile {
+  final SocialRelationshipRead socialRelationship;
   final CheckinProfileUser user;
   final CheckinProfileCheckin checkin;
   final List<CheckinProfileMedia> media;
@@ -97,6 +99,7 @@ class CheckinProfile {
   final DateTime? theirActionCreatedAt;
 
   CheckinProfile({
+    this.socialRelationship = const SocialRelationshipRead.missing(),
     required this.user,
     required this.checkin,
     required this.media,
@@ -158,6 +161,10 @@ class CheckinProfile {
 
     // Backward compatibility: fallback to flat fields if relationship doesn't exist
     return CheckinProfile(
+      socialRelationship: SocialRelationshipRead.fromPayload(
+        json, surface: RelationshipSurface.checkin,
+        targetUserId: relationshipMap(json['user'])?['id']?.toString(),
+      ),
       user: CheckinProfileUser.fromJson(
         json['user'] is Map
             ? Map<String, dynamic>.from(json['user'] as Map)
@@ -250,6 +257,7 @@ class CheckinProfileUser {
 }
 
 class PublicUserProfile {
+  final SocialRelationshipRead socialRelationship;
   final String id;
   final String? username;
   final String fullName;
@@ -266,6 +274,7 @@ class PublicUserProfile {
   final PublicUserActiveCheckin? activeCheckin;
 
   const PublicUserProfile({
+    this.socialRelationship = const SocialRelationshipRead.missing(),
     required this.id,
     this.username,
     required this.fullName,
@@ -299,6 +308,9 @@ class PublicUserProfile {
     final id = json['id']?.toString() ?? '';
     final photoReference = MediaReference.profilePhoto(json, userId: id);
     return PublicUserProfile(
+      socialRelationship: SocialRelationshipRead.fromPayload(
+        json, surface: RelationshipSurface.profile, targetUserId: id,
+      ),
       id: id,
       username: readString(const ['username', 'user_name']),
       fullName:

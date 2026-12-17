@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:kmstry_frontend/core/notifications/relationship_notification_copy.dart';
 import 'package:kmstry_frontend/core/performance/performance_diagnostics.dart';
 import 'package:kmstry_frontend/core/ui/app_back_button.dart';
 import 'package:kmstry_frontend/core/ui/premium_feedback.dart';
@@ -21,6 +22,7 @@ import 'package:kmstry_frontend/features/venue/presentation/venue_team_page.dart
 import 'package:kmstry_frontend/features/venue/presentation/venue_claim_rejected_page.dart';
 import 'package:kmstry_frontend/core/venue/venue_session.dart';
 import 'package:kmstry_frontend/features/content_moderation/data/pending_public_media.dart';
+import 'social_notice_page.dart';
 
 const _kKmstryBlue = Color(0xFF1A9FE8);
 const _kKmstryTeal = Color(0xFF1FD9A8);
@@ -43,7 +45,8 @@ class NotificationPage extends StatefulWidget {
   State<NotificationPage> createState() => _NotificationPageState();
 }
 
-class _NotificationPageState extends State<NotificationPage> {
+class _NotificationPageState extends State<NotificationPage>
+    with WidgetsBindingObserver {
   late final _repo = widget.repository ?? NotificationRepository();
   late final _matchRepo = widget.matchRepository ?? MatchRepository();
   late final _authRepo = widget.authRepository ?? AuthRepository();
@@ -72,6 +75,7 @@ class _NotificationPageState extends State<NotificationPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bindRealtime();
     unawaited(_realtime.ensureConnected());
     _loadNotifications();
@@ -79,9 +83,21 @@ class _NotificationPageState extends State<NotificationPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _eventsSub?.cancel();
     _stateSub?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_readFlight != null) {
+        _reloadAfterRead = true;
+      } else {
+        unawaited(_loadNotifications());
+      }
+    }
   }
 
   Future<void> _loadNotifications() {
@@ -271,7 +287,7 @@ class _NotificationPageState extends State<NotificationPage> {
     _eventsSub = _realtime.events.listen((envelope) {
       if (!mounted) return;
       final unread = _readUnreadCount(envelope.payload);
-      if (unread != null && !envelope.isConnectionNotice) {
+      if (unread != null && !envelope.requiresSourceRefresh) {
         _unreadEventRevision++;
         NotificationUnreadScope.of(context)?.updateUnreadCount(unread);
       }
@@ -285,6 +301,7 @@ class _NotificationPageState extends State<NotificationPage> {
           }
           return;
         case 'friendship.changed':
+        case 'social.relationship.changed':
         case 'notification.invalidated':
           final peer = envelope.payload['otherUserId'];
           if (envelope.payload['active'] == false &&
@@ -331,7 +348,7 @@ class _NotificationPageState extends State<NotificationPage> {
     // via unreadCount field above; nothing to insert into the list.
     if (notificationMap['id'] == null) return true;
     final model = NotificationModel.fromJson(notificationMap);
-    if (model.type == 'match_created') {
+    if (model.type == 'match_created' || model.isSocialNotice) {
       if (_readFlight != null) _reloadAfterRead = true;
       return false; // Refresh from the same visibility rule as the badge.
     }
@@ -363,7 +380,7 @@ class _NotificationPageState extends State<NotificationPage> {
         n.type == 'match_created' ||
         n.type == 'liked_you' ||
         n.type == 'interested';
-    if (!verifiesRelationship) return _openNotification(n);
+    if (!verifiesRelationship && !n.isSocialNotice) return _openNotification(n);
     setState(() => _openingNotice = n.id);
     try {
       await _openNotification(n);
@@ -374,6 +391,30 @@ class _NotificationPageState extends State<NotificationPage> {
 
   Future<void> _openNotification(NotificationModel n) async {
     final data = _profileContextData(n);
+
+    if (n.isSocialNotice) {
+      final reference = n.socialNotice;
+      if (reference == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('This notification is no longer available.'),
+          ),
+        );
+        return;
+      }
+      final scope = _repo.scope;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SocialNoticePage(
+            notice: reference,
+            repository: _repo,
+            expectedScope: scope,
+          ),
+        ),
+      );
+      if (mounted && _repo.scope == scope) unawaited(_loadNotifications());
+      return;
+    }
 
     if (n.type == 'report_update') {
       final raw = data['contentRemoved'] ?? data['content_removed'];
@@ -838,11 +879,31 @@ class _NotificationPageState extends State<NotificationPage> {
     return source;
   }
 
-  String _displayTitle(NotificationModel n) =>
-      n.type == 'match_created' ? 'Connection made' : n.title;
+  /// In-app copy uses the sender returned by the authenticated inbox read.
+  /// Stored/push copy stays generic, and realtime social events trigger a read.
+  String? _socialRequestSenderName(NotificationModel n) {
+    if (n.type != 'connect_requested' && n.type != 'interest_requested') {
+      return null;
+    }
+    final sender = _asMap(n.data?['relatedUser']);
+    final target = n.socialNotice?.targetUserId;
+    if (sender == null || target == null || sender['id'] != target) return null;
+    return _firstNonEmptyString(sender, const ['fullName', 'username']);
+  }
+
+  String _displayTitle(NotificationModel n) => n.type == 'match_created'
+      ? 'Connection made'
+      : _socialRequestSenderName(n) ?? n.title;
 
   String _displayBody(NotificationModel n) {
-    if (n.type != 'match_created') return n.body;
+    if (_socialRequestSenderName(n) != null) {
+      return n.type == 'interest_requested'
+          ? 'Is interested in you at this venue.'
+          : 'Sent you a connection request.';
+    }
+    if (n.type != 'match_created') {
+      return relationshipNotificationBody(n.type, n.body);
+    }
     final data = _profileContextData(n);
     final related = _asMap(data['relatedUser']);
     final name =
@@ -861,10 +922,17 @@ class _NotificationPageState extends State<NotificationPage> {
   IconData _iconForType(String type) {
     switch (type) {
       case 'match_created':
+      case 'connect_accepted':
         return Icons.auto_awesome_rounded;
+      case 'connect_requested':
+      case 'liked_you':
+      case 'interested':
+        return Icons.person_add_alt_1_rounded;
+      case 'temporary_chat_started':
+        return Icons.mark_chat_read_outlined;
       case 'new_message':
         return Icons.chat_bubble_outline;
-      case 'liked_you':
+      case 'interest_requested':
         return Icons.favorite_rounded;
       case 'venue_claim_approved':
         return Icons.store_rounded;

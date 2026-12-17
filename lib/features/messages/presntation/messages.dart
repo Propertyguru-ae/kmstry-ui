@@ -262,6 +262,8 @@ class DmListPageState extends State<DmListPage> with WidgetsBindingObserver {
             ? current.unreadCount + 1
             : current.unreadCount);
     final updated = ChatListItem(
+      access: current.access,
+      socialRelationship: current.socialRelationship,
       id: current.id,
       lastMessageAt:
           lastMessageAt == null ||

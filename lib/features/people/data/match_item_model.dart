@@ -1,8 +1,22 @@
 import '../../../core/media/media_reference.dart';
+import 'social_relationship.dart';
 
 /// Model for GET /matches list item.
 /// Backend returns: match_id, chat_id, user_id, full_name.
 class MatchItem {
+  bool get usesConnect =>
+      socialRelationship.encoding == RelationshipEncoding.v1 &&
+      socialRelationship.value?.legacyMode == false;
+  bool get isDurableFriend => switch (socialRelationship.encoding) {
+    RelationshipEncoding.missing => true, // Existing legacy list/manual item.
+    RelationshipEncoding.legacy =>
+      socialRelationship.value?.connection == ConnectionState.connected,
+    RelationshipEncoding.v1 =>
+      socialRelationship.value?.connection == ConnectionState.connected &&
+          socialRelationship.value?.friendshipId == matchId,
+    _ => false,
+  };
+  final SocialRelationshipRead socialRelationship;
   final String matchId;
   final String? connectionVersion;
   final String? chatId;
@@ -21,6 +35,7 @@ class MatchItem {
   final MediaReference? userPhotoReference;
 
   MatchItem({
+    this.socialRelationship = const SocialRelationshipRead.missing(),
     required this.matchId,
     this.connectionVersion,
     this.chatId,
@@ -110,6 +125,11 @@ class MatchItem {
     );
 
     return MatchItem(
+      socialRelationship: SocialRelationshipRead.fromPayload(
+        json,
+        surface: RelationshipSurface.friendship,
+        targetUserId: userId,
+      ),
       matchId: matchId,
       connectionVersion: json['connection_version'] as String?,
       chatId: chatId,

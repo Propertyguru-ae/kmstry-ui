@@ -1,4 +1,5 @@
 import '../../../core/models/public_age.dart';
+import 'social_relationship.dart';
 
 class UsernameSearchItem {
   final String id;
@@ -13,6 +14,7 @@ class UsernameSearchItem {
   final String? theirAction;
   final String? relationshipState;
   final String? bio;
+  final SocialRelationshipRead socialRelationship;
 
   UsernameSearchItem({
     required this.id,
@@ -27,6 +29,7 @@ class UsernameSearchItem {
     this.theirAction,
     this.relationshipState,
     this.bio,
+    this.socialRelationship = const SocialRelationshipRead.missing(),
   });
 
   factory UsernameSearchItem.fromJson(Map<String, dynamic> json) {
@@ -120,6 +123,9 @@ class UsernameSearchItem {
       theirAction: theirAction?.toLowerCase(),
       relationshipState: status,
       bio: readString(json, const ['bio', 'bio_text', 'about', 'aboutMe']),
+      socialRelationship: SocialRelationshipRead.fromPayload(
+        json, surface: RelationshipSurface.search, targetUserId: json['id']?.toString(),
+      ),
     );
   }
 }

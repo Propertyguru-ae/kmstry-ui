@@ -15,6 +15,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:kmstry_frontend/main.dart' show navigatorKey;
 import 'package:kmstry_frontend/core/network/network_error.dart';
+import 'package:kmstry_frontend/core/network/api_exception.dart';
 import 'package:kmstry_frontend/core/ui/app_back_button.dart';
 import 'package:kmstry_frontend/core/ui/cached_image.dart';
 import 'package:kmstry_frontend/core/media/media_reference.dart';
@@ -33,6 +34,8 @@ import 'package:kmstry_frontend/core/theme/app_theme.dart';
 import 'package:kmstry_frontend/features/auth/data/auth_repository.dart';
 import 'package:kmstry_frontend/core/storage/secure_storage.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_detail_model.dart';
+import 'package:kmstry_frontend/features/chat/data/chat_access_snapshot.dart';
+import 'package:kmstry_frontend/features/chat/presentation/chat_access_notice.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_list_item_model.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_message_model.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_realtime_service.dart';
@@ -60,7 +63,12 @@ class MessageDetailPage extends StatefulWidget {
   /// Sohbet listesinden gelen okunmamış sayısı — "Unread messages" ayracını
   /// ilk okunmamış mesajın üstüne koymak için (0 = ayraç yok).
   final int initialUnreadCount;
+
+  /// A confirmed Social Connections entry must never fall back to legacy
+  /// sending permissions if a later chat response is missing access metadata.
+  final bool requireSocialAccess;
   final ChatRepository? repository;
+  final ChatRealtimeService? realtimeService;
   final VenueContextRepository? venueContextRepository;
   final GooglePhotoLinkLauncher? phoneLinkLauncher;
   final CheckinRepository? checkinRepository;
@@ -72,7 +80,9 @@ class MessageDetailPage extends StatefulWidget {
     required this.otherName,
     required this.otherPhotoUrl,
     this.initialUnreadCount = 0,
+    this.requireSocialAccess = false,
     this.repository,
+    this.realtimeService,
     this.venueContextRepository,
     this.phoneLinkLauncher,
     this.checkinRepository,
@@ -90,10 +100,106 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   String? _venuePhoneLookupId;
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
-  final ChatRealtimeService _realtime = ChatRealtimeService();
+  late final ChatRealtimeService _realtime =
+      widget.realtimeService ?? ChatRealtimeService();
 
   ChatDetail? _chat;
   bool _safetyActionBusy = false;
+  bool _accessVerified = false;
+  bool _accessRefreshFailed = false;
+  bool _accessSuspended = false;
+  DateTime? _expiredAccessDeadline;
+  Timer? _accessDeadlineTimer;
+  Timer? _accessRefreshTimer;
+  late final Object _accountScope;
+  Object get _currentAccountScope => (
+    SecureStorage.sessionRevision,
+    AuthRepository.contextRevision,
+    ChatMemoryCache.shared.generation,
+  );
+  bool get _scopeCurrent => mounted && _accountScope == _currentAccountScope;
+  bool get _newChatAccess =>
+      _chat != null && (widget.requireSocialAccess || _chat!.access.isNew);
+  bool get _visitChatEnded {
+    final access = _chat?.access;
+    return access?.kind == ChatAccessKind.temporary &&
+        (!access!.permitsSendingAt(DateTime.now()) ||
+            (_expiredAccessDeadline != null &&
+                !access.expiresAt!.isAfter(_expiredAccessDeadline!)));
+  }
+
+  bool get _canWrite =>
+      _scopeCurrent &&
+      !_accessSuspended &&
+      _chat?.permitsSendingAt(DateTime.now()) == true &&
+      (!_newChatAccess || (_accessVerified && !_visitChatEnded));
+
+  void _stopComposing() {
+    _typingStartDebounce?.cancel();
+    _typingStopDebounce?.cancel();
+    _remoteTypingTimeout?.cancel();
+    _emitTypingStopIfNeeded();
+    _isOtherTyping = false;
+    _replyingTo = null;
+    // Keep the unsent draft; never automatically resend after Connect.
+  }
+
+  void _scheduleAccessChecks() {
+    _accessDeadlineTimer?.cancel();
+    _accessRefreshTimer?.cancel();
+    if (!_scopeCurrent ||
+        _accessSuspended ||
+        !_newChatAccess ||
+        _chat == null) {
+      return;
+    }
+    final deadline = _chat!.access.expiresAt;
+    if (deadline != null && !_visitChatEnded) {
+      final delay = deadline.difference(DateTime.now());
+      _accessDeadlineTimer = Timer(
+        delay.isNegative ? Duration.zero : delay,
+        () {
+          if (!mounted || !_scopeCurrent) return;
+          setState(() {
+            _expiredAccessDeadline = deadline;
+            _accessVerified = false;
+            _stopComposing();
+          });
+          unawaited(_loadChat(silent: true, preserveScroll: true));
+        },
+      );
+    }
+    // B06 owns new lifecycle events. Refresh while visible as a fallback;
+    // every send remains server-authorized even before a checkout event arrives.
+    _accessRefreshTimer = Timer(const Duration(seconds: 30), () {
+      if (!_scopeCurrent) return;
+      if (ModalRoute.of(context)?.isCurrent != true) {
+        // A picker/menu may cover the chat when this fires. Keep the next
+        // access check scheduled even if that route is dismissed without a send.
+        _scheduleAccessChecks();
+        return;
+      }
+      unawaited(_loadChat(silent: true, preserveScroll: true));
+    });
+  }
+
+  void _pauseNewChatAccess() {
+    if (!_newChatAccess) return;
+    setState(() {
+      _accessVerified = false;
+      _stopComposing();
+    });
+  }
+
+  void _denyChatWrite(Object error) {
+    if (!mounted || !_scopeCurrent) return;
+    setState(() {
+      _accessVerified = false;
+      _chat = _chat?.copyWith(canSendMessages: false);
+      _stopComposing();
+    });
+    unawaited(_loadChat(silent: true, preserveScroll: true));
+  }
 
   /// Effective chat id: widget.chatId or set after createChat on first send.
   String? _chatId;
@@ -159,14 +265,23 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   @override
   void initState() {
     super.initState();
+    // Capture before the first asynchronous read, never after an account switch.
+    _accountScope = _currentAccountScope;
     FriendshipChanges.changes.addListener(_onFriendshipChanged);
     WidgetsBinding.instance.addObserver(this);
     debugPrint('💬 [Detail] Listener baglaniyor');
     _chatId = _normalizeChatId(widget.chatId);
     _cacheChangesSub = _repo.cacheChanges.listen((id) {
-      if (!mounted || id != _chatId) return;
+      if (!_scopeCurrent || id != _chatId) return;
       final cached = _repo.cachedChat(id);
       if (cached == null) return;
+      if (!cached.permitsSendingAt(DateTime.now())) {
+        setState(() {
+          _accessVerified = false;
+          _chat = _chat?.copyWith(canSendMessages: false);
+          _stopComposing();
+        });
+      }
       final visibleIds = _chat?.messages.map((m) => m.id).toSet() ?? <String>{};
       final shouldScroll = _isNearBottom();
       for (final message in cached.messages) {
@@ -199,21 +314,25 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   void _onFriendshipChanged() {
     final change = FriendshipChanges.changes.value;
-    if (!mounted || change == null) return;
+    if (!mounted || !_scopeCurrent || change == null) return;
     final target = widget.otherUserId.isNotEmpty
         ? widget.otherUserId
         : _chat?.otherUser?.id;
     if (change.userId.isNotEmpty && change.userId != target) return;
     setState(() {
+      _accessVerified = false;
       _chat = _chat?.copyWith(isActive: false, canSendMessages: false);
+      _stopComposing();
     });
-    unawaited(_loadChat(silent: true));
+    unawaited(_loadChat(silent: true, preserveScroll: true));
   }
 
   @override
   void dispose() {
     FriendshipChanges.changes.removeListener(_onFriendshipChanged);
     _pdfPreviews.dispose();
+    _accessDeadlineTimer?.cancel();
+    _accessRefreshTimer?.cancel();
     _cacheChangesSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     debugPrint('💬 [Detail] Listener temizleniyor');
@@ -239,8 +358,10 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted || !_scopeCurrent) return;
     final cid = _chatId;
     if (state == AppLifecycleState.resumed) {
+      _accessSuspended = false;
       if (cid != null && cid.isNotEmpty) {
         PushManager.instance.markChatVisible(cid);
       }
@@ -250,7 +371,10 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       //   yükleme: getChat en güncel mesajları kesin getirir, okundu işaretler,
       //   alta kaydırır. (Kırılgan artımlı catch-up'a bel bağlamaz.)
       // - Yukarıda geçmiş okuyorsa → görünümü zıplatmadan artımlı catch-up.
-      if (_isNearBottom()) {
+      if (_newChatAccess) {
+        _pauseNewChatAccess();
+        unawaited(_loadChat(silent: true, preserveScroll: true));
+      } else if (_isNearBottom()) {
         unawaited(_loadChat(silent: true));
       } else {
         unawaited(_catchUpMessages());
@@ -262,6 +386,12 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden;
     if (shouldClearActiveChat && cid != null && cid.isNotEmpty) {
+      setState(() {
+        _accessSuspended = true;
+        _stopComposing();
+      });
+      _accessDeadlineTimer?.cancel();
+      _accessRefreshTimer?.cancel();
       PushManager.instance.markChatHidden(cid);
       _realtime.leaveChat(cid);
       _activeChatRefreshTimer?.cancel();
@@ -279,6 +409,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   /// widget.otherUserId bildirimden boş gelirse yüklenen chat'ten kullan.
   /// Başlıktaki isme/avatara dokununca karşı kullanıcının profilini açar.
   Future<void> _openOtherProfile() async {
+    if (!mounted || !_scopeCurrent) return;
     final userId = _effectiveOtherUserId;
     if (userId.isEmpty) return;
     await Navigator.of(context).push(
@@ -290,14 +421,20 @@ class _MessageDetailPageState extends State<MessageDetailPage>
               ? widget.otherPhotoUrl
               : null,
           chatIdHint: _chatId,
-          isMatchedHint: _chat?.isActive == true,
+          isMatchedHint:
+              _chat?.isActive == true &&
+              (!_newChatAccess ||
+                  _chat?.access.kind == ChatAccessKind.connection),
           hideVenueInfo: true,
         ),
       ),
     );
     // Profilde block/unblock yapılmış olabilir — dönünce sohbet durumunu
     // (canSendMessages / isBlocked) tazele ki input doğru kilitlensin.
-    if (mounted) unawaited(_loadChat());
+    if (_scopeCurrent) {
+      _pauseNewChatAccess();
+      unawaited(_loadChat(silent: true, preserveScroll: true));
+    }
   }
 
   String get _effectiveOtherUserId => widget.otherUserId.isNotEmpty
@@ -323,7 +460,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   void _bindRealtimeStreams() {
     _realtimeEventsSub = _realtime.events.listen(_handleRealtimeEvent);
     _realtimeStateSub = _realtime.connectionState.listen((state) {
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       setState(() {
         _isSocketConnected = state == ChatRealtimeConnectionState.connected;
         _isSocketReconnecting =
@@ -476,7 +613,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   Future<void> _loadCurrentUser() async {
     try {
       final me = await AuthRepository().getMe();
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       setState(() {
         _currentUserId = me['id'] as String?;
       });
@@ -538,12 +675,16 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   Future<void> _connectRealtimeIfPossible() async {
     final cid = _chatId;
-    if (cid == null || cid.isEmpty) return;
+    if (!_scopeCurrent || _accessSuspended || cid == null || cid.isEmpty) {
+      return;
+    }
     final token = await SecureStorage.getAccessToken();
-    if (!mounted) return;
+    if (!mounted || !_scopeCurrent || _accessSuspended) return;
     if (token == null || token.isEmpty) return;
     await _realtime.connectWithToken(token: token);
-    if (!mounted || _chatId != cid) return;
+    if (!mounted || !_scopeCurrent || _accessSuspended || _chatId != cid) {
+      return;
+    }
     debugPrint('💬 [Detail] chat.join => $cid');
     PushManager.instance.markChatVisible(cid);
     _realtime.joinChat(cid);
@@ -552,6 +693,8 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   Future<void> _markDisplayedChatRead(String cid) async {
     if (!mounted ||
+        !_scopeCurrent ||
+        _accessSuspended ||
         _chatId != cid ||
         _markReadInFlight ||
         ModalRoute.of(context)?.isCurrent != true) {
@@ -570,7 +713,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   void _startActiveChatRefresh(String cid) {
     _activeChatRefreshTimer?.cancel();
     _activeChatRefreshTimer = Timer.periodic(const Duration(seconds: 45), (_) {
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent || _accessSuspended) return;
       PushManager.instance.markChatVisible(cid);
       _realtime.joinChat(cid);
     });
@@ -578,7 +721,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   Future<void> _catchUpMessages() async {
     final cid = _chatId;
-    if (cid == null || cid.isEmpty) return;
+    if (!_scopeCurrent || cid == null || cid.isEmpty) return;
 
     try {
       // Kaydırmadan önce kullanıcı en altta (son mesajları okurken) mıydı?
@@ -596,8 +739,8 @@ class _MessageDetailPageState extends State<MessageDetailPage>
           cursor: cursor,
           limit: 100,
         );
+        if (!mounted || !_scopeCurrent || _chatId != cid) return;
         if (page.items.isEmpty) break;
-        if (!mounted) return;
         for (final message in page.items) {
           final before = _chat?.messages.length ?? 0;
           _mergeOrInsertMessage(message, shouldScroll: false);
@@ -640,7 +783,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   void _handleRealtimeEvent(ChatRealtimeEnvelope envelope) {
-    if (!mounted) return;
+    if (!mounted || !_scopeCurrent) return;
     final payload = envelope.payload;
     final eventChatId = _readStringField(payload, const ['chatId', 'chat_id']);
     final activeChatId = _chatId;
@@ -665,6 +808,10 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
     switch (envelope.event) {
       case 'socket.reconnected':
+        if (_newChatAccess) {
+          _pauseNewChatAccess();
+          unawaited(_loadChat(silent: true, preserveScroll: true));
+        }
         unawaited(_catchUpMessages());
         return;
       case 'message.created':
@@ -729,6 +876,13 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         _removeMessageById(messageId);
         return;
       case 'chat.updated':
+        // markChatRead also emits chat.updated for the unread badge. Reloading
+        // on that list-only event creates a GET -> read -> update -> GET loop.
+        // Access invalidations are explicitly tagged by the social lifecycle.
+        if (_newChatAccess && payload['accessChanged'] == true) {
+          _pauseNewChatAccess();
+          unawaited(_loadChat(silent: true, preserveScroll: true));
+        }
         _touchCursor(
           _parseIsoDateTime(
             payload['lastMessageAt'] ?? payload['last_message_at'],
@@ -759,6 +913,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         });
         return;
       case 'typing.start':
+        if (!mounted || !_canWrite) return;
         final userId = _readStringField(payload, const ['userId', 'user_id']);
         if (userId == null || userId != _effectiveOtherUserId) return;
         _remoteTypingTimeout?.cancel();
@@ -905,6 +1060,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   void _onMessageTextChanged(String raw) {
+    if (!mounted || !_canWrite) return;
     final cid = _chatId;
     if (cid == null || cid.isEmpty) return;
 
@@ -919,7 +1075,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     if (!_typingStartSent) {
       _typingStartDebounce?.cancel();
       _typingStartDebounce = Timer(const Duration(milliseconds: 250), () {
-        if (!mounted) return;
+        if (!mounted || !_canWrite) return;
         if (_messageController.text.trim().isEmpty) return;
         _typingStartSent = true;
         _realtime.sendTypingStart(chatId: cid);
@@ -932,7 +1088,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     });
   }
 
-  Future<void> _loadChat({bool silent = false}) async {
+  Future<void> _loadChat({
+    bool silent = false,
+    bool preserveScroll = false,
+  }) async {
+    if (!mounted || !_scopeCurrent) return;
     final cid = _chatId;
     if (cid == null) return;
     final request = ++_chatLoadRequest;
@@ -949,11 +1109,19 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     try {
       // Reading messages must not wait for the separate multi-query read receipt.
       final timer = Stopwatch()..start();
-      final detail = await _repo.getChat(cid, markRead: false, take: 30);
+      var detail = await _repo.getChat(cid, markRead: false, take: 30);
       if (kDebugMode) {
         debugPrint('[Perf] chat_open ${timer.elapsedMilliseconds}ms');
       }
-      if (!mounted || request != _chatLoadRequest) return;
+      if (!_scopeCurrent || request != _chatLoadRequest) return;
+      if (detail.id != cid) throw StateError('Conversation response mismatch');
+      if ((widget.requireSocialAccess || _newChatAccess) &&
+          !detail.access.isNew) {
+        detail = detail.copyWith(
+          access: const ChatAccessSnapshot.unavailable(),
+          canSendMessages: false,
+        );
+      }
       setState(() {
         // Per-message read_at is carried on each message, so "Seen" persists
         // across reopens with no extra hydration.
@@ -970,7 +1138,28 @@ class _MessageDetailPageState extends State<MessageDetailPage>
                 )
                 .toList() ??
             <ChatMessage>[];
-        _chat = detail.copyWith(messages: [...detail.messages, ...pending]);
+        final oldestFresh = detail.messages.isEmpty
+            ? null
+            : detail.messages
+                  .map((m) => m.createdAt)
+                  .reduce((a, b) => a.isBefore(b) ? a : b);
+        final history = preserveScroll && oldestFresh != null
+            ? (_chat?.messages
+                      .where(
+                        (m) =>
+                            !m.id.startsWith('temp-') &&
+                            m.createdAt.isBefore(oldestFresh) &&
+                            !detail.messages.any((fresh) => fresh.id == m.id),
+                      )
+                      .toList() ??
+                  <ChatMessage>[])
+            : <ChatMessage>[];
+        _chat = detail.copyWith(
+          messages: [...detail.messages, ...history, ...pending],
+        );
+        _accessVerified = true;
+        _accessRefreshFailed = false;
+        if (!_canWrite) _stopComposing();
         _loading = false;
         // Sunucudan gelen gerçek presence — sayfa yeni açıldığında henüz bir
         // realtime presence eventi gelmemiş olabilir, varsayılan "true" yanlış
@@ -980,17 +1169,24 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       _refreshCursorFromMessages(detail.messages);
       _resolveUnreadDivider(detail.messages);
       _messageListReady = true;
-      _scrollToBottom();
+      if (!preserveScroll) _scrollToBottom();
+      _scheduleAccessChecks();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_markDisplayedChatRead(cid));
       });
     } catch (e) {
       debugPrint('❌ getChat error: $e');
-      if (!mounted || request != _chatLoadRequest) return;
+      if (!_scopeCurrent || request != _chatLoadRequest) return;
       setState(() {
         if (_chat == null) _error = e.toString();
         _loading = false;
+        if (_newChatAccess) {
+          _accessVerified = false;
+          _accessRefreshFailed = true;
+          _stopComposing();
+        }
       });
+      _scheduleAccessChecks();
     }
   }
 
@@ -1014,7 +1210,8 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   /// Pagination: load older messages when user scrolls to top using before_id.
   Future<void> _loadMoreMessages() async {
     final cid = _chatId;
-    if (cid == null ||
+    if (!_scopeCurrent ||
+        cid == null ||
         _loadingMore ||
         _chat == null ||
         _hasReachedEndOfMessages) {
@@ -1037,8 +1234,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         beforeId: oldestId,
         take: 30,
       );
-      if (!mounted) return;
-      final existingIds = messages.map((m) => m.id).toSet();
+      if (!mounted || !_scopeCurrent) return;
+      if (detail.id != cid) throw StateError('Conversation response mismatch');
+      final existingIds = _chat!.messages.map((m) => m.id).toSet();
       final older = detail.messages
           .where((m) => !existingIds.contains(m.id))
           .toList();
@@ -1059,7 +1257,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && _scopeCurrent) setState(() => _loadingMore = false);
     }
   }
 
@@ -1083,7 +1281,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   void _sendMessage() {
-    if (_chat?.canSendMessages == false) return;
+    if (!mounted || !_canWrite) return;
     final rawText = _messageController.text.trim();
     if (rawText.isEmpty) return;
     final cid = _normalizeChatId(_chatId);
@@ -1137,6 +1335,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     String optimisticTempId,
     String? replyToId,
   ) async {
+    if (!mounted || !_canWrite) return;
     try {
       final sentMessage = await _repo.sendMessage(
         cid,
@@ -1145,19 +1344,19 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         clientMessageId: clientMessageId,
         replyToId: replyToId,
       );
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _removeMessageById(optimisticTempId);
       _mergeOrInsertMessage(sentMessage);
     } catch (e) {
       debugPrint('❌ sendMessage error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       // Blok / inaktif sohbet: retry işe yaramaz → balonu kaldır, metni geri ver,
       // sohbeti tazele (input kilitlensin) ve anlaşılır uyarı göster.
       if (_isBlockedOrInactiveError(e)) {
         final accountUnavailable = _isRecipientUnavailableError(e);
         _removeMessageById(optimisticTempId);
         _messageController.text = text;
-        unawaited(_loadChat());
+        _denyChatWrite(e);
         await showPremiumErrorDialog(
           context,
           title: accountUnavailable
@@ -1189,6 +1388,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   /// Başarısız bir mesajı yeniden gönderir: aynı client_message_id ile (backend
   /// idempotent dedupe eder), balonu "gönderiliyor" durumuna alıp tekrar dener.
   Future<void> _retryFailedMessage(ChatMessage message) async {
+    if (!mounted || !_canWrite) return;
     final cid = _normalizeChatId(_chatId);
     if (cid == null || !message.sendFailed) return;
     // "Gönderiliyor" durumuna al (kırmızı "!" kaybolsun).
@@ -1215,6 +1415,13 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   /// Backend, block/inaktif sohbette 403 "cannot send messages while blocked"
   /// veya "Chat is not active" döndürür — bunları generic hatadan ayırır.
   bool _isBlockedOrInactiveError(Object e) {
+    if (e is ApiException &&
+        (e.statusCode == 403 ||
+            e.statusCode == 404 ||
+            e.data['errorCode'] == 'CHAT_READ_ONLY' ||
+            e.data['errorCode'] == 'VISIT_ENDED')) {
+      return true;
+    }
     final s = e.toString().toLowerCase();
     return s.contains('block') ||
         s.contains('not active') ||
@@ -1332,6 +1539,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   void _setReplyTarget(ChatMessage message) {
+    if (!mounted || !_canWrite) return;
     if (!mounted) return;
     setState(() => _replyingTo = message);
   }
@@ -1422,10 +1630,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   Future<void> _forwardSelectedMessages() async {
+    if (!_scopeCurrent) return;
     final messages = _selectedForwardMessages();
     if (messages.isEmpty) return;
     final selection = await _openForwardRecipientSheet(messages);
-    if (!mounted) return;
+    if (!mounted || !_scopeCurrent) return;
     _exitForwardSelection();
     if (selection == null) return;
     final (targets, note) = selection;
@@ -1850,12 +2059,12 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     await Future.wait(
       targets.map((target) async {
         try {
+          _assertForwardAccess(target);
           await Future.wait(
-            messages.map(
-              (message) => _sendForwardedMessage(target.id, message),
-            ),
+            messages.map((message) => _sendForwardedMessage(target, message)),
           );
           if (note.isNotEmpty) {
+            _assertForwardAccess(target);
             await _repo.sendMessage(target.id, messageType: 'text', text: note);
           }
         } catch (e) {
@@ -1865,7 +2074,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       }),
     );
 
-    if (failures.isEmpty) return;
+    if (failures.isEmpty || _accountScope != _currentAccountScope) return;
     _showRootForwardError(
       _forwardErrorMessage(
         firstError,
@@ -1887,6 +2096,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
     if (isOfflineError(error)) {
       return "You're offline. Check your connection and try again.";
+    }
+    if (error is ApiException && error.data['errorCode'] == 'CHAT_READ_ONLY') {
+      return who != null
+          ? "This conversation with $who is read-only. The message wasn't sent."
+          : "Some conversations are read-only, so the message wasn't sent.";
     }
     if (raw.contains('not active') || raw.contains('no longer friends')) {
       return who != null
@@ -1991,7 +2205,26 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     );
   }
 
-  Future<void> _sendForwardedMessage(String targetChatId, ChatMessage message) {
+  void _assertForwardAccess(ChatListItem target) {
+    // Delivery intentionally survives the source route's replacement, but
+    // never an account change or an expired/revoked destination permission.
+    if (_accountScope != _currentAccountScope) {
+      throw StateError('Account changed');
+    }
+    if (!_repo.canMessage(target)) {
+      throw ApiException(
+        statusCode: 403,
+        data: {
+          'errorCode': 'CHAT_READ_ONLY',
+          'message': 'This conversation is read-only.',
+        },
+      );
+    }
+  }
+
+  Future<void> _sendForwardedMessage(ChatListItem target, ChatMessage message) {
+    _assertForwardAccess(target);
+    final targetChatId = target.id;
     if (message.messageType == 'venue' && message.venueId != null) {
       return _repo.sendMessage(
         targetChatId,
@@ -2399,6 +2632,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
           isMe: isMe,
           bubbleChild: _buildBubbleClone(message, isMe),
           reactionEmojis: _reactionEmojis,
+          canInteract: _canWrite,
           myReaction: _myReactionOf(message)?.emoji,
           onReaction: (emoji) {
             Navigator.of(dialogContext).pop();
@@ -2523,6 +2757,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   bool _canEditMessage(ChatMessage message, bool isMe) {
+    if (!_canWrite) return false;
     if (!isMe) return false;
     if (message.messageType != 'text') return false;
     if ((message.text ?? '').trim().isEmpty) return false;
@@ -2615,6 +2850,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   /// Genişletilmiş emoji seçici ("+" reaction butonu).
   Future<void> _showMoreReactionsPicker(ChatMessage message) async {
+    if (!mounted || !_canWrite) return;
     final recent = await _loadRecentReactionEmojis();
     const fallbackRecent = ['💜', '😁', '😀', '😂', '😍', '😙', '😣'];
     const smileys = [
@@ -3129,6 +3365,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   /// Reaction toggle — optimistic: UI anında güncellenir, hatada geri alınır.
   Future<void> _toggleReaction(ChatMessage message, String emoji) async {
+    if (!mounted || !_canWrite) return;
     final cid = _normalizeChatId(_chatId);
     final me = _currentUserId;
     if (cid == null || me == null || message.id.startsWith('temp-')) return;
@@ -3152,18 +3389,20 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         message.id,
         emoji,
       );
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _applyReactions(message.id, serverReactions);
     } catch (e) {
       debugPrint('❌ toggleReaction error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _applyReactions(message.id, previous);
+      if (_isBlockedOrInactiveError(e)) _denyChatWrite(e);
     }
   }
 
   /// Kendi text mesajını düzenle: WhatsApp tarzı inline edit composer →
   /// optimistic güncelle → PATCH.
   Future<void> _startEditMessage(ChatMessage message) async {
+    if (!mounted || !_canWrite) return;
     final cid = _normalizeChatId(_chatId);
     if (cid == null || message.id.startsWith('temp-')) return;
 
@@ -3183,7 +3422,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       transitionBuilder: (ctx, animation, secondaryAnimation, child) => child,
     );
     if (newText == null || newText.isEmpty || newText == message.text) return;
-    if (!mounted) return;
+    if (!mounted || !_canWrite) return;
 
     final previousText = message.text;
     final previousEditedAt = message.editedAt;
@@ -3196,11 +3435,12 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       await _repo.editMessage(cid, message.id, text: newText);
     } catch (e) {
       debugPrint('❌ editMessage error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _mergeOrInsertMessage(
         message.copyWith(text: previousText, editedAt: previousEditedAt),
         shouldScroll: false,
       );
+      if (_isBlockedOrInactiveError(e)) _denyChatWrite(e);
       await showPremiumErrorDialog(
         context,
         message:
@@ -3453,22 +3693,44 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       ),
       body: DecoratedBox(
         decoration: BoxDecoration(color: _chatBackground),
-        child: Column(
-          children: [
-            Expanded(
-              // Mesaj listesine dokununca klavye kapansın (WhatsApp davranışı).
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
-                child: _buildMessageList(),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            children: [
+              if (_newChatAccess &&
+                  _canWrite &&
+                  _chat!.access.kind == ChatAccessKind.temporary)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: constraints.maxHeight * .30,
+                  ),
+                  child: SingleChildScrollView(
+                    child: ChatAccessNotice(access: _chat!.access),
+                  ),
+                ),
+              Expanded(
+                // Mesaj listesine dokununca klavye kapansın (WhatsApp davranışı).
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+                  child: _buildMessageList(),
+                ),
               ),
-            ),
-            _forwardSelectionMode
-                ? _buildForwardSelectionBar()
-                : _chat?.canSendMessages == false
-                ? _buildInactiveBanner()
-                : _buildMessageInput(),
-          ],
+              _forwardSelectionMode
+                  ? _buildForwardSelectionBar()
+                  : !_canWrite
+                  ? _newChatAccess
+                        ? ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: constraints.maxHeight * .45,
+                            ),
+                            child: SingleChildScrollView(
+                              child: _buildInactiveBanner(),
+                            ),
+                          )
+                        : _buildInactiveBanner()
+                  : _buildMessageInput(),
+            ],
+          ),
         ),
       ),
     );
@@ -3731,7 +3993,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
                         ),
                       )
                     : _SwipeToReply(
-                        enabled: _chat?.canSendMessages != false,
+                        enabled: _canWrite,
                         onReply: () => _setReplyTarget(msg),
                         child: bubbleWithReactions,
                       );
@@ -4040,15 +4302,18 @@ class _MessageDetailPageState extends State<MessageDetailPage>
               ),
             ),
             const SizedBox(width: 8),
-            Text(
-              count == 1 ? '1 selected' : '$count selected',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurface,
-                fontSize: 15.5,
-                fontWeight: FontWeight.w700,
+            Expanded(
+              child: Text(
+                count == 1 ? '1 selected' : '$count selected',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurface,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
-            const Spacer(),
             // Gölge Ink'te olursa Material dikdörtgenine kırpılır.
             DecoratedBox(
               decoration: BoxDecoration(
@@ -5061,6 +5326,25 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   Widget _buildInactiveBanner() {
+    if (_newChatAccess &&
+        _chat?.isBlocked != true &&
+        _chat?.blockedByMe != true &&
+        _chat?.blockedMe != true &&
+        _chat?.otherUserUnavailable != true) {
+      return SafeArea(
+        top: false,
+        child: ChatAccessNotice(
+          access: _chat!.access,
+          expired: _visitChatEnded,
+          checking: !_accessVerified && !_visitChatEnded,
+          refreshFailed: _accessRefreshFailed && !_visitChatEnded,
+          onRefresh: () =>
+              unawaited(_loadChat(silent: true, preserveScroll: true)),
+          onProfile: _effectiveOtherUserId.isEmpty ? null : _openOtherProfile,
+        ),
+      );
+    }
+    if (_chat == null) return const SizedBox.shrink();
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
       decoration: BoxDecoration(
@@ -5075,7 +5359,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       ),
       child: SafeArea(
         child: Text(
-          _chat?.isBlocked == true
+          _chat?.isBlocked == true ||
+                  _chat?.blockedByMe == true ||
+                  _chat?.blockedMe == true
               ? 'Messaging is paused because one of you blocked the other. You can still view your chat history.'
               : _chat?.otherUserUnavailable == true
               ? 'This account can no longer receive new messages. You can still view your chat history.'
@@ -5289,6 +5575,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   /// WhatsApp tarzı ek menüsü: + butonuna basınca çıkan seçenekler.
   void _openAttachmentSheet() {
+    if (!mounted || !_canWrite) return;
     FocusManager.instance.primaryFocus?.unfocus();
     final isDark = _isDarkMode;
     // Uygulamanın sheet/dialog paleti: sayfa zemininden bir ton ayrışır.
@@ -5422,9 +5709,8 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   /// Belge seç → önizleme/onay → optimistic bubble → yükle → mesajı gönder.
   Future<void> _pickAndSendFile() async {
-    if (_chat?.canSendMessages == false) return;
+    if (!mounted || !_canWrite) return;
     final cid = _normalizeChatId(_chatId);
-    final sessionGeneration = ChatMemoryCache.shared.generation;
     if (cid == null) {
       unawaited(
         showPremiumErrorDialog(
@@ -5454,7 +5740,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       );
     } catch (e) {
       debugPrint('❌ file pick error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       await showPremiumErrorDialog(
         context,
         message: 'Could not access the file. Please try again.',
@@ -5462,7 +5748,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       return;
     }
     final pickedPath = result?.files.single.path;
-    if (pickedPath == null || !mounted) return;
+    if (pickedPath == null || !mounted || !_canWrite) return;
     final pickedName = result!.files.single.name;
     final pickedSize = result.files.single.size;
     if (pickedSize > ChatPdfPreviewService.maxDocumentBytes) {
@@ -5482,10 +5768,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         ),
       ),
     );
-    if (!mounted ||
-        confirmed != true ||
-        sessionGeneration != ChatMemoryCache.shared.generation ||
-        _chat?.canSendMessages == false) {
+    if (!mounted || confirmed != true || !_canWrite) {
       return;
     }
 
@@ -5507,7 +5790,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
     try {
       final uploaded = await _repo.uploadChatFile(File(pickedPath));
-      if (!mounted || sessionGeneration != ChatMemoryCache.shared.generation) {
+      if (!mounted || !_scopeCurrent) {
+        return;
+      }
+      if (!_canWrite) {
+        _removeMessageById(optimisticTempId);
         return;
       }
       final sentMessage = await _repo.sendMessage(
@@ -5518,7 +5805,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         fileName: uploaded.fileName.isNotEmpty ? uploaded.fileName : pickedName,
         clientMessageId: clientMessageId,
       );
-      if (!mounted || sessionGeneration != ChatMemoryCache.shared.generation) {
+      if (!mounted || !_scopeCurrent) {
         return;
       }
       _confirmedDocumentPreviews[sentMessage.id] = pickedPath;
@@ -5526,13 +5813,13 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       _mergeOrInsertMessage(sentMessage);
     } catch (e) {
       debugPrint('❌ sendFile error: $e');
-      if (!mounted || sessionGeneration != ChatMemoryCache.shared.generation) {
+      if (!mounted || !_scopeCurrent) {
         return;
       }
       _removeMessageById(optimisticTempId);
       if (_isBlockedOrInactiveError(e)) {
         final accountUnavailable = _isRecipientUnavailableError(e);
-        unawaited(_loadChat());
+        _denyChatWrite(e);
         await showPremiumErrorDialog(
           context,
           title: accountUnavailable
@@ -5638,7 +5925,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   /// Galeriden seç ya da kameradan çek → optimistic lokal bubble → Spaces'e
   /// yükle → image mesajı olarak gönder. Hata olursa bubble geri alınır.
   Future<void> _pickAndSendImage(ImageSource source) async {
-    if (_chat?.canSendMessages == false) return;
+    if (!mounted || !_canWrite) return;
     final cid = _normalizeChatId(_chatId);
     if (cid == null) {
       unawaited(
@@ -5677,7 +5964,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
           maxHeight: 1600,
           imageQuality: 82,
         );
-        if (picked != null && mounted) {
+        if (picked != null && mounted && _canWrite) {
           pickedFile = await Navigator.push<File>(
             context,
             MaterialPageRoute(
@@ -5701,7 +5988,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       }
     } catch (e) {
       debugPrint('❌ image pick error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       await showPremiumErrorDialog(
         context,
         message: source == ImageSource.camera
@@ -5710,10 +5997,10 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       );
       return;
     }
-    if (pickedFile == null || !mounted) return;
+    if (pickedFile == null || !_canWrite) return;
 
     final (sourceWidth, sourceHeight) = await _decodeImageSize(pickedFile);
-    if (!mounted) return;
+    if (!mounted || !_canWrite) return;
     final uploadFile = await MediaCompressor.compressImage(
       pickedFile,
       maxDimension: 1280,
@@ -5721,12 +6008,13 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       sourceWidth: sourceWidth,
       sourceHeight: sourceHeight,
     );
-    if (!mounted) return;
+    if (!mounted || !_canWrite) return;
 
     // Resmin gerçek boyutunu decode et → hem optimistic balon hem backend'e
     // gönderilir, böylece alıcıda resim indirilmeden önce doğru en-boy kutusu
     // ayrılır (layout kaymaz, scroll bozulmaz).
     final (imgW, imgH) = await _decodeImageSize(uploadFile);
+    if (!mounted || !_canWrite) return;
 
     final clientMessageId = _nextClientMessageId();
     final optimisticTempId = 'temp-$clientMessageId';
@@ -5749,6 +6037,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
     try {
       final uploaded = await _repo.uploadChatImage(uploadFile);
+      if (!mounted || !_scopeCurrent) return;
+      if (!_canWrite) {
+        _removeMessageById(optimisticTempId);
+        return;
+      }
       final sentMessage = await _repo.sendMessage(
         cid,
         messageType: 'image',
@@ -5759,17 +6052,17 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         clientMessageId: clientMessageId,
         localUploadedImage: uploadFile,
       );
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _confirmedImagePreviews[sentMessage.id] = uploadFile.path;
       _removeMessageById(optimisticTempId);
       _mergeOrInsertMessage(sentMessage);
     } catch (e) {
       debugPrint('❌ sendImage error: $e');
-      if (!mounted) return;
+      if (!mounted || !_scopeCurrent) return;
       _removeMessageById(optimisticTempId);
       if (_isBlockedOrInactiveError(e)) {
         final accountUnavailable = _isRecipientUnavailableError(e);
-        unawaited(_loadChat());
+        _denyChatWrite(e);
         await showPremiumErrorDialog(
           context,
           title: accountUnavailable
@@ -6155,6 +6448,7 @@ class _OverlayMenuItemSpec {
 /// (ayrı bir AnimationController gerekmez), böylece açılış/kapanış otomatik
 /// senkron kalır ve geri tuşu/dışına dokunma zaten route pop ile çalışır.
 class _MessageActionOverlay extends StatelessWidget {
+  final bool canInteract;
   final Animation<double> animation;
   final Offset bubbleOrigin;
   final Size bubbleSize;
@@ -6182,6 +6476,7 @@ class _MessageActionOverlay extends StatelessWidget {
     required this.isMe,
     required this.bubbleChild,
     required this.reactionEmojis,
+    required this.canInteract,
     required this.myReaction,
     required this.onReaction,
     required this.onMoreReactions,
@@ -6222,7 +6517,8 @@ class _MessageActionOverlay extends StatelessWidget {
     final reactionBarWidth = (reactionEmojis.length + 1) * 42.0 + 14;
 
     final items = <_OverlayMenuItemSpec>[
-      _OverlayMenuItemSpec(Icons.reply_rounded, 'Reply', onReply, null),
+      if (canInteract)
+        _OverlayMenuItemSpec(Icons.reply_rounded, 'Reply', onReply, null),
       _OverlayMenuItemSpec(Icons.forward_rounded, 'Forward', onForward, null),
       if (canCopy)
         _OverlayMenuItemSpec(Icons.copy_rounded, 'Copy', onCopy, null),
@@ -6327,65 +6623,66 @@ class _MessageActionOverlay extends StatelessWidget {
             ),
           ),
           // 3) Reaction barı
-          Positioned(
-            left: reactionBarLeft,
-            top: reactionBarTop,
-            child: FadeTransition(
-              opacity: fade,
-              child: SlideTransition(
-                position: barSlide,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 7,
-                  ),
-                  decoration: BoxDecoration(
-                    color: barBg,
-                    borderRadius: BorderRadius.circular(30),
-                    border: Border.all(color: borderColor),
-                    boxShadow: shadow,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final emoji in reactionEmojis)
+          if (canInteract)
+            Positioned(
+              left: reactionBarLeft,
+              top: reactionBarTop,
+              child: FadeTransition(
+                opacity: fade,
+                child: SlideTransition(
+                  position: barSlide,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: barBg,
+                      borderRadius: BorderRadius.circular(30),
+                      border: Border.all(color: borderColor),
+                      boxShadow: shadow,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final emoji in reactionEmojis)
+                          InkWell(
+                            borderRadius: BorderRadius.circular(24),
+                            onTap: () => onReaction(emoji),
+                            child: Container(
+                              padding: const EdgeInsets.all(6),
+                              decoration: myReaction == emoji
+                                  ? BoxDecoration(
+                                      color: AppTheme.brandPrimary.withValues(
+                                        alpha: 0.16,
+                                      ),
+                                      shape: BoxShape.circle,
+                                    )
+                                  : null,
+                              child: Text(
+                                emoji,
+                                style: const TextStyle(fontSize: 25),
+                              ),
+                            ),
+                          ),
                         InkWell(
                           borderRadius: BorderRadius.circular(24),
-                          onTap: () => onReaction(emoji),
-                          child: Container(
+                          onTap: onMoreReactions,
+                          child: Padding(
                             padding: const EdgeInsets.all(6),
-                            decoration: myReaction == emoji
-                                ? BoxDecoration(
-                                    color: AppTheme.brandPrimary.withValues(
-                                      alpha: 0.16,
-                                    ),
-                                    shape: BoxShape.circle,
-                                  )
-                                : null,
-                            child: Text(
-                              emoji,
-                              style: const TextStyle(fontSize: 25),
+                            child: Icon(
+                              Icons.add_reaction_outlined,
+                              size: 22,
+                              color: isDark ? Colors.white70 : Colors.black54,
                             ),
                           ),
                         ),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(24),
-                        onTap: onMoreReactions,
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Icon(
-                            Icons.add_reaction_outlined,
-                            size: 22,
-                            color: isDark ? Colors.white70 : Colors.black54,
-                          ),
-                        ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
           // 4) Aksiyon menüsü
           Positioned(
             left: menuLeft,

@@ -8,6 +8,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../../firebase_options.dart';
 import '../notifications/notifications_service.dart';
+import '../notifications/relationship_notification_copy.dart';
 import 'push_audience.dart';
 
 /// Top-level FCM background handler.
@@ -44,7 +45,10 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   final data = message.data;
   if (!await PushAudience.isCurrent(data)) return;
   final title = (data['title'] as String?) ?? '';
-  final body = (data['body'] as String?) ?? '';
+  final body = relationshipNotificationBody(
+    data['type'],
+    (data['body'] as String?) ?? '',
+  );
   if (title.isEmpty && body.isEmpty) return;
 
   // Initialize the local-notifications plugin (no navigatorKey — routing is

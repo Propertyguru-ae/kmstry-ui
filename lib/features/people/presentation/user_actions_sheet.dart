@@ -12,6 +12,7 @@ Future<void> showUserActionsSheet(
   required VoidCallback onReport,
   required VoidCallback onToggleBlock,
   bool isBlocked = false,
+  String removeLabel = 'Remove friend',
 }) {
   const danger = Color(0xFFEF4444);
   return showAppSheet<void>(
@@ -43,7 +44,7 @@ Future<void> showUserActionsSheet(
                 children: [
                   if (onRemoveFriend != null)
                     row(
-                      'Remove friend',
+                      removeLabel,
                       Icons.person_remove_outlined,
                       danger,
                       onRemoveFriend,

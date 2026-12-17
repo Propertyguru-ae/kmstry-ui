@@ -392,6 +392,7 @@ class ChatRealtimeService {
       'chat.unread.updated',
       'chat.updated',
       'friendship.changed',
+      'social.relationship.changed',
       'chat.read',
       'presence.online',
       'presence.offline',
@@ -428,6 +429,9 @@ class ChatRealtimeService {
       }
     }
 
+    if (event == 'social.relationship.changed') {
+      FriendshipChanges.invalidated(payload['otherUserId']?.toString() ?? '');
+    }
     if (event == 'friendship.changed') {
       final peer = payload['otherUserId']?.toString() ?? '';
       final raw = payload['friendship'];
@@ -435,7 +439,11 @@ class ChatRealtimeService {
         peer,
         active: payload['active'] == true,
         friendship: raw is Map && raw['match_id'] is String
-            ? MatchItem.fromJson({...Map<String, dynamic>.from(raw), 'user_id': peer}) : null,
+            ? MatchItem.fromJson({
+                ...Map<String, dynamic>.from(raw),
+                'user_id': peer,
+              })
+            : null,
       );
     }
     debugPrint('💬 [Realtime] Event alindi: $event');

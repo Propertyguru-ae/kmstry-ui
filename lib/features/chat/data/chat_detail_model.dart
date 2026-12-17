@@ -1,8 +1,12 @@
 import 'chat_message_model.dart';
 import 'chat_list_item_model.dart';
+import '../../people/data/social_relationship.dart';
+import 'chat_access_snapshot.dart';
 
 /// Response of GET /chats/:id — chat + messages (created_at DESC from backend).
 class ChatDetail {
+  final SocialRelationshipRead socialRelationship;
+  final ChatAccessSnapshot access;
   final String id;
   final List<ChatMessage> messages;
   final ChatListItemUser? otherUser;
@@ -15,6 +19,8 @@ class ChatDetail {
   final bool canSendMessages;
 
   ChatDetail({
+    this.socialRelationship = const SocialRelationshipRead.missing(),
+    this.access = const ChatAccessSnapshot.legacy(),
     required this.id,
     required this.messages,
     this.otherUser,
@@ -25,9 +31,19 @@ class ChatDetail {
     this.blockedMe = false,
     this.otherUserUnavailable = false,
     bool? canSendMessages,
-  }) : canSendMessages = canSendMessages ?? (isActive && !otherUserUnavailable);
+  }) : canSendMessages =
+           (canSendMessages ?? isActive) &&
+           !isBlocked &&
+           !blockedByMe &&
+           !blockedMe &&
+           !otherUserUnavailable;
+
+  bool permitsSendingAt(DateTime now) =>
+      canSendMessages && access.permitsSendingAt(now);
 
   ChatDetail copyWith({
+    SocialRelationshipRead? socialRelationship,
+    ChatAccessSnapshot? access,
     String? id,
     List<ChatMessage>? messages,
     ChatListItemUser? otherUser,
@@ -39,7 +55,19 @@ class ChatDetail {
     bool? otherUserUnavailable,
     bool? canSendMessages,
   }) {
+    final safetyRevoked =
+        isBlocked == true ||
+        blockedByMe == true ||
+        blockedMe == true ||
+        otherUserUnavailable == true;
+    final accessRevoked = isActive == false || canSendMessages == false;
     return ChatDetail(
+      access: access ?? this.access,
+      socialRelationship: safetyRevoked
+          ? const SocialRelationshipRead.unavailable()
+          : accessRevoked && socialRelationship == null
+          ? const SocialRelationshipRead.missing()
+          : socialRelationship ?? this.socialRelationship,
       id: id ?? this.id,
       messages: messages ?? this.messages,
       otherUser: otherUser ?? this.otherUser,
@@ -73,7 +101,14 @@ class ChatDetail {
           .toList();
     }
 
+    final relationship = SocialRelationshipRead.fromPayload(
+      json,
+      surface: RelationshipSurface.chat,
+      targetUserId: relationshipMap(otherUserRaw)?['id']?.toString(),
+    );
     return ChatDetail(
+      socialRelationship: relationship,
+      access: ChatAccessSnapshot.fromPayload(json, relationship),
       id: json['id'] as String,
       messages: list,
       otherUser: parseUser(otherUserRaw),
@@ -83,7 +118,9 @@ class ChatDetail {
       blockedByMe: json['blocked_by_me'] as bool? ?? false,
       blockedMe: json['blocked_me'] as bool? ?? false,
       otherUserUnavailable: json['other_user_unavailable'] as bool? ?? false,
-      canSendMessages: json['can_send_messages'] as bool?,
+      canSendMessages: json['can_send_messages'] is bool
+          ? json['can_send_messages'] as bool
+          : null,
     );
   }
 

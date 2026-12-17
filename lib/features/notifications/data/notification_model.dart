@@ -1,3 +1,5 @@
+import 'social_notification.dart';
+
 /// Model for GET /notifications list item.
 /// Backend returns snake_case (is_read, created_at, dedupe_key).
 class NotificationModel {
@@ -11,6 +13,9 @@ class NotificationModel {
   final bool isRead;
   final DateTime createdAt;
   final String? dedupeKey;
+
+  bool get isSocialNotice => socialNotificationKinds.contains(type);
+  SocialNoticeRef? get socialNotice => SocialNoticeRef.parse(id, type, data);
 
   NotificationModel({
     required this.id,
@@ -46,6 +51,12 @@ class NotificationModel {
     if (dataRaw is Map) {
       dataMap = Map<String, dynamic>.from(dataRaw);
     }
+    if (json['social_notice'] is Map) {
+      dataMap ??= <String, dynamic>{};
+      dataMap['social_notice'] = Map<String, dynamic>.from(
+        json['social_notice'] as Map,
+      );
+    }
     // New backend payload may provide relationship context at root level.
     if (json['relationship'] is Map ||
         json['activeCheckin'] is Map ||
@@ -54,18 +65,27 @@ class NotificationModel {
         json['related_user'] is Map) {
       dataMap ??= <String, dynamic>{};
       if (json['relationship'] is Map) {
-        dataMap['relationship'] = Map<String, dynamic>.from(json['relationship'] as Map);
+        dataMap['relationship'] = Map<String, dynamic>.from(
+          json['relationship'] as Map,
+        );
       }
       if (json['activeCheckin'] is Map) {
-        dataMap['activeCheckin'] = Map<String, dynamic>.from(json['activeCheckin'] as Map);
+        dataMap['activeCheckin'] = Map<String, dynamic>.from(
+          json['activeCheckin'] as Map,
+        );
       } else if (json['active_checkin'] is Map) {
-        dataMap['activeCheckin'] =
-            Map<String, dynamic>.from(json['active_checkin'] as Map);
+        dataMap['activeCheckin'] = Map<String, dynamic>.from(
+          json['active_checkin'] as Map,
+        );
       }
       if (json['relatedUser'] is Map) {
-        dataMap['relatedUser'] = Map<String, dynamic>.from(json['relatedUser'] as Map);
+        dataMap['relatedUser'] = Map<String, dynamic>.from(
+          json['relatedUser'] as Map,
+        );
       } else if (json['related_user'] is Map) {
-        dataMap['relatedUser'] = Map<String, dynamic>.from(json['related_user'] as Map);
+        dataMap['relatedUser'] = Map<String, dynamic>.from(
+          json['related_user'] as Map,
+        );
       }
     }
 

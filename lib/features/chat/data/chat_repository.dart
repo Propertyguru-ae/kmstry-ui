@@ -15,6 +15,7 @@ import 'package:kmstry_frontend/features/chat/data/chat_list_item_model.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_message_model.dart';
 import 'chat_memory_cache.dart';
 import 'chat_image_cache.dart';
+import 'chat_access_snapshot.dart';
 
 class ChatRepository {
   ChatRepository({
@@ -41,9 +42,12 @@ class ChatRepository {
   ChatDetail? cachedChat(String chatId) => _cache.detail(chatId);
 
   bool canMessage(ChatListItem row) {
-    if (row.isBlocked || !row.canSendMessages) return false;
+    final now = DateTime.now();
+    if (!row.permitsSendingAt(now)) return false;
+    final detail = _cache.detail(row.id);
+    if (detail != null && !detail.permitsSendingAt(now)) return false;
     final current = _cache.chats?.where((c) => c.id == row.id).firstOrNull;
-    return current == null || (!current.isBlocked && current.canSendMessages);
+    return current == null || current.permitsSendingAt(now);
   }
 
   /// Messages history includes ended friendships; recipients must pass canMessage.
@@ -136,6 +140,9 @@ class ChatRepository {
     final generation = _cache.generation;
     final revision = _cache.relationshipRevision;
     final snapshot = _cache.detail(chatId);
+    final accessTicket = beforeId == null
+        ? _cache.beginAccessRead(chatId)
+        : null;
     final token = await _token();
     if (token == null) throw Exception('Not authenticated');
 
@@ -151,7 +158,17 @@ class ChatRepository {
       headers: {'Authorization': 'Bearer $token'},
     );
 
-    final detail = ChatDetail.fromJson(data as Map<String, dynamic>);
+    var detail = ChatDetail.fromJson(data as Map<String, dynamic>);
+    if (!detail.access.isNew &&
+        (snapshot?.access.isNew == true ||
+            _cache.detail(chatId)?.access.isNew == true)) {
+      // Keep this guard in the shared cache as well as the page. A missing
+      // field on refresh must not unlock the chat after closing/reopening it.
+      detail = detail.copyWith(
+        access: const ChatAccessSnapshot.unavailable(),
+        canSendMessages: false,
+      );
+    }
     // History pages are not the latest page: never replace its warm snapshot.
     if (generation != _cache.generation ||
         _cache.relationshipChangedSince(detail, revision) ||
@@ -160,6 +177,10 @@ class ChatRepository {
       return detail.copyWith(isActive: false, canSendMessages: false);
     }
     if (beforeId != null) return detail;
+    if ((detail.access.isNew || _cache.detail(chatId)?.access.isNew == true) &&
+        !_cache.isLatestAccessRead(chatId, accessTicket!)) {
+      return _cache.detail(chatId) ?? detail.copyWith(canSendMessages: false);
+    }
     return _cache.acceptDetail(detail, snapshot);
   }
 
