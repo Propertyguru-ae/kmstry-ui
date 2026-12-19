@@ -1405,25 +1405,8 @@ class _VenueMapViewState extends State<VenueMapView> {
             position: node.position,
             icon: icon,
             zIndexInt: node.containsSelected ? 3 : 2,
-            onTap: () {
-              final nextZoom = node.count > 20
-                  ? (camera.zoom + 3.0)
-                  : (camera.zoom + 2.0);
-
-              _mapController?.animateCamera(
-                CameraUpdate.newCameraPosition(
-                  CameraPosition(
-                    target: node.position,
-                    zoom: nextZoom.clamp(3.0, 21.0),
-                  ),
-                ),
-              );
-              _mapController?.animateCamera(
-                CameraUpdate.newCameraPosition(
-                  CameraPosition(target: node.position, zoom: nextZoom),
-                ),
-              );
-            },
+            consumeTapEvents: true,
+            onTap: () => _onClusterTap(node),
           ),
         );
       } else {
@@ -1454,7 +1437,18 @@ class _VenueMapViewState extends State<VenueMapView> {
       }
     }
 
-    _appendSearchSelectionMarker(builtMarkers);
+    // A standalone search pin must not cover the group it belongs to.
+    final search = _selectedSearchVenue;
+    if (search != null &&
+        !limitedNodes.any(
+          (node) =>
+              node.isCluster &&
+              node.venues.any(
+                (v) => _venueIdentity(v) == _venueIdentity(search),
+              ),
+        )) {
+      _appendSearchSelectionMarker(builtMarkers);
+    }
 
     final markerKey =
         '${_markerFingerprint(builtMarkers)}|${_pressedMarkerVenueKey ?? ''}';
@@ -1463,6 +1457,89 @@ class _VenueMapViewState extends State<VenueMapView> {
     if (mounted) {
       setState(() => _markers = builtMarkers);
     }
+  }
+
+  Future<void> _onClusterTap(VenueClusterNode node) async {
+    if (!mounted) return;
+    final map = _mapController;
+    final zoom = _latestCameraPosition?.zoom ?? 15;
+    const maxZoom = 21.0;
+    if (map != null && !node.sharesCoordinates && zoom < maxZoom) {
+      final nextZoom = math.min(maxZoom, zoom + (node.count > 20 ? 3.0 : 2.0));
+      await map.animateCamera(
+        CameraUpdate.newCameraPosition(
+          CameraPosition(target: node.position, zoom: nextZoom),
+        ),
+      );
+      return;
+    }
+
+    // Overlapping coordinates cannot split, even at maximum zoom.
+    final venues = node.venues.map(_venueWithLiveStats).toList()
+      ..sort((a, b) {
+        final distance = (a.distanceMeters ?? double.infinity).compareTo(
+          b.distanceMeters ?? double.infinity,
+        );
+        return distance != 0 ? distance : a.name.compareTo(b.name);
+      });
+    final selected = await showModalBottomSheet<Venue>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.8,
+      ),
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 8, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${venues.length} venues here',
+                      style: Theme.of(sheetContext).textTheme.titleLarge
+                          ?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: MaterialLocalizations.of(
+                      sheetContext,
+                    ).closeButtonTooltip,
+                    icon: const Icon(Icons.close_rounded),
+                    onPressed: () => Navigator.pop(sheetContext),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                primary: false,
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                itemCount: venues.length,
+                itemBuilder: (_, i) {
+                  final venue = venues[i];
+                  return VenueListItem(
+                    venue: venue,
+                    isSelected: _matchesSelectedVenue(venue),
+                    isActiveCheckin:
+                        _activeCheckinVenueId != null &&
+                        venue.id == _activeCheckinVenueId,
+                    onTap: (v) => Navigator.pop(sheetContext, v),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted && selected != null) await _openVenueDetailFromMap(selected);
   }
 
   BitmapDescriptor _defaultSingleIcon() {

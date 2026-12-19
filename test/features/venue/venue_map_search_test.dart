@@ -9,6 +9,8 @@ import 'package:google_maps_flutter_platform_interface/google_maps_flutter_platf
     as maps;
 import 'package:kmstry_frontend/features/venue/data/venue_model.dart';
 import 'package:kmstry_frontend/features/venue/data/venue_repository.dart';
+import 'package:kmstry_frontend/features/venue/presentation/cluster_service.dart';
+import 'package:kmstry_frontend/features/venue/presentation/venue_detail_page.dart';
 import 'package:kmstry_frontend/features/venue/presentation/venue_map_view.dart';
 
 class _Geo extends GeolocatorPlatform {
@@ -32,12 +34,16 @@ class _Geo extends GeolocatorPlatform {
 class _Maps extends maps.MethodChannelGoogleMapsFlutter {
   final ids = <int>{};
   int animations = 0;
+  CameraPosition? destination;
   @override
   Future<void> animateCamera(
     CameraUpdate cameraUpdate, {
     required int mapId,
   }) async {
     animations++;
+    if (cameraUpdate is maps.CameraUpdateNewCameraPosition) {
+      destination = cameraUpdate.cameraPosition;
+    }
   }
 
   @override
@@ -107,15 +113,16 @@ class _Search extends VenueRepository {
       const PlaceGeometry(placeId: 'area', latitude: 51.49, longitude: -0.15);
 }
 
-Venue _venue(String name, List<String> types) => Venue.fromJson({
-  'placeId': name,
-  'name': name,
-  'types': types,
-  'venueType': 'restaurant',
-  'source': 'google',
-  'latitude': 51.4925,
-  'longitude': -0.1566,
-});
+Venue _venue(String name, List<String> types, {double latitude = 51.4925}) =>
+    Venue.fromJson({
+      'placeId': name,
+      'name': name,
+      'types': types,
+      'venueType': 'restaurant',
+      'source': 'google',
+      'latitude': latitude,
+      'longitude': -0.1566,
+    });
 
 Future<void> _start(WidgetTester t, VenueMapView view) async {
   final geo = GeolocatorPlatform.instance;
@@ -161,7 +168,144 @@ Future<void> _select(WidgetTester t, String label) async {
   await t.pumpAndSettle();
 }
 
+GoogleMap _map(WidgetTester t) => t.widget<GoogleMap>(find.byType(GoogleMap));
+
+Future<Marker> _group(WidgetTester t) async {
+  // PNG encoding runs on the engine thread outside Flutter's fake clock.
+  for (var n = 0; n < 50; n++) {
+    final markers = _map(t).markers;
+    if (markers.length == 1 &&
+        markers.single.markerId.value.startsWith('cluster:')) {
+      return markers.single;
+    }
+    await t.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await t.pump();
+  }
+  fail('No group marker: ${_map(t).markers.map((m) => m.markerId.value)}');
+}
+
 void main() {
+  test('every multi-venue cell is counted, including groups of two to six', () {
+    for (final count in [1, 2, 3, 4, 5, 6, 7, 21]) {
+      final group = const VenueClusterService()
+          .buildClusters(
+            venues: List.generate(count, (i) => _venue('Bar $i', ['bar'])),
+            zoom: 15,
+            visibleBounds: LatLngBounds(
+              southwest: const LatLng(51.48, -0.17),
+              northeast: const LatLng(51.51, -0.14),
+            ),
+          )
+          .single;
+      expect(group.count, count);
+      expect(group.isCluster, count >= 2);
+      expect(group.sharesCoordinates, count >= 2);
+    }
+  });
+
+  testWidgets('tapping a group zooms once and separates distinct locations', (
+    t,
+  ) async {
+    await _start(
+      t,
+      VenueMapView(
+        venues: [
+          _venue('Alpha', ['bar']),
+          _venue('Beta', ['bar'], latitude: 51.4930),
+          _venue('Gamma', ['bar'], latitude: 51.4932),
+        ],
+      ),
+    );
+    final group = await _group(t);
+    expect(group.consumeTapEvents, isTrue);
+    group.onTap!();
+    await t.pumpAndSettle();
+    final platform = maps.GoogleMapsFlutterPlatform.instance as _Maps;
+    expect(platform.animations, 1);
+    expect(platform.destination!.target, group.position);
+    expect(platform.destination!.zoom, 17);
+    _map(t).onCameraMove!(platform.destination!);
+    _map(t).onCameraIdle!();
+    await t.pumpAndSettle();
+    expect(_map(t).markers, hasLength(3));
+    expect(
+      _map(t).markers.every((m) => m.markerId.value.startsWith('venue:')),
+      isTrue,
+    );
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
+  testWidgets(
+    'a shared pin lists only matching venues and opens the chosen details',
+    (t) async {
+      await _start(
+        t,
+        VenueMapView(
+          venues: [
+            _venue('Alpha', ['bar']),
+            _venue('Beta', ['bar']),
+            _venue('Cafe', ['cafe']),
+          ],
+        ),
+      );
+      await _select(t, 'Bars');
+      final group = await _group(t);
+      group.onTap!();
+      await t.pumpAndSettle();
+      expect((maps.GoogleMapsFlutterPlatform.instance as _Maps).animations, 0);
+      final sheet = find.byType(BottomSheet);
+      expect(find.text('2 venues here'), findsOneWidget);
+      expect(
+        find.descendant(of: sheet, matching: find.text('Alpha')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: sheet, matching: find.text('Cafe')),
+        findsNothing,
+      );
+      await t.tap(find.descendant(of: sheet, matching: find.text('Beta')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      await t.pump(const Duration(milliseconds: 500));
+      expect(
+        t.widget<VenueDetailPage>(find.byType(VenueDetailPage)).venue.name,
+        'Beta',
+      );
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump(const Duration(seconds: 1));
+    },
+  );
+
+  testWidgets(
+    'very close venues still grouped at maximum zoom open a dismissible list',
+    (t) async {
+      await _start(
+        t,
+        VenueMapView(
+          venues: [
+            _venue('Alpha', ['bar']),
+            _venue('Beta', ['bar'], latitude: 51.4925001),
+          ],
+        ),
+      );
+      _map(t).onCameraMove!(
+        const CameraPosition(target: LatLng(51.4925, -0.1566), zoom: 21),
+      );
+      _map(t).onCameraIdle!();
+      await t.pumpAndSettle();
+      final group = await _group(t);
+      group.onTap!();
+      await t.pumpAndSettle();
+      expect(find.text('2 venues here'), findsOneWidget);
+      expect((maps.GoogleMapsFlutterPlatform.instance as _Maps).animations, 0);
+      await t.tap(find.byTooltip('Close'));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+    },
+  );
+
   for (final (label, key, type) in [
     ('Bars', 'bar', 'bar'),
     ('Restaurants', 'restaurant', 'restaurant'),
