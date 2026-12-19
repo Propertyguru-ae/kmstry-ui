@@ -41,6 +41,21 @@ class ChatDetail {
   bool permitsSendingAt(DateTime now) =>
       canSendMessages && access.permitsSendingAt(now);
 
+  /// Merge only the access fields. Messages may have changed during the read.
+  ChatDetail withAccessFrom(ChatDetail state) {
+    if (id != state.id) throw StateError('Conversation response mismatch');
+    return copyWith(
+      socialRelationship: state.socialRelationship,
+      access: state.access,
+      isActive: state.isActive,
+      isBlocked: state.isBlocked,
+      blockedByMe: state.blockedByMe,
+      blockedMe: state.blockedMe,
+      otherUserUnavailable: state.otherUserUnavailable,
+      canSendMessages: state.canSendMessages,
+    );
+  }
+
   ChatDetail copyWith({
     SocialRelationshipRead? socialRelationship,
     ChatAccessSnapshot? access,

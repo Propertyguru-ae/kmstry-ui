@@ -11,6 +11,18 @@ class _Api extends ApiClient {
   final calls = <({String path, Map<String, String>? headers})>[];
   Completer<Object?>? pending;
   Object? result;
+  Map<String, dynamic>? sent;
+  @override
+  Future<dynamic> patch(
+    String path, {
+    Map<String, String>? headers,
+    Map<String, dynamic>? body,
+  }) async {
+    calls.add((path: path, headers: headers));
+    sent = body;
+    return pending == null ? result : await pending!.future;
+  }
+
   @override
   Future<dynamic> get(
     String path, {
@@ -30,6 +42,52 @@ class _Repository extends NotificationRepository {
 }
 
 void main() {
+  test(
+    'visible receipt uses the exact displayed version and a server-provided remaining count',
+    () async {
+      final api = _Api()
+        ..result = {
+          'updatedIds': ['shown'],
+          'unreadCount': 3,
+        };
+      final repo = _Repository(api: api, tokenProvider: () async => 'token');
+      final item = NotificationModel(
+        id: 'shown',
+        type: 'liked_you',
+        title: 'Sender',
+        body: '',
+        createdAt: DateTime.utc(2026, 7, 20),
+      );
+      final receipt = await repo.markVisibleAsRead([item]);
+      expect(api.calls.single.path, '/notifications/read-visible');
+      expect(api.sent, {
+        'items': [
+          {'id': 'shown', 'createdAt': '2026-07-20T00:00:00.000Z'},
+        ],
+      });
+      expect(receipt.updatedIds, {'shown'});
+      expect(receipt.unreadCount, 3);
+      api.result = [];
+      await repo.getNotifications(before: item);
+      expect(Uri.parse(api.calls.last.path).queryParameters, {
+        'limit': '50',
+        'cursor': '2026-07-20T00:00:00.000Z',
+        'cursorId': 'shown',
+      });
+    },
+  );
+
+  test('a late badge response cannot cross accounts', () async {
+    final api = _Api()..pending = Completer<Object?>();
+    final repo = _Repository(api: api, tokenProvider: () async => 'token');
+    final result = repo.getUnreadCount();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.calls.single.path, '/notifications/unread-count');
+    repo.revision++;
+    api.pending!.complete({'unreadCount': 2});
+    await expectLater(result, throwsA(isA<RequestSessionChanged>()));
+  });
+
   for (final kind in socialNotificationKinds) {
     test('$kind validates its exact source and destination', () {
       final ref = SocialNoticeRef.parse(

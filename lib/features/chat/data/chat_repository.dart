@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -127,6 +128,61 @@ class ChatRepository {
       throw Exception('Create chat response missing id');
     }
     return id;
+  }
+
+  Future<void> prefetchChat(String chatId) async {
+    // Never take the latest access ticket from a foreground detail request.
+    if (_cache.hasAccessRead(chatId)) return;
+    await getChat(chatId, markRead: false, take: 30);
+  }
+
+  /// Refresh the displayed permission only. Never reuse a cached grant.
+  Future<({ChatDetail state, DateTime? lastMessageAt})> getChatAccess(
+    ChatDetail current,
+  ) async {
+    final chatId = current.id;
+    final generation = _cache.generation;
+    final revision = _cache.relationshipRevision;
+    final ticket = _cache.beginAccessRead(chatId);
+    final token = await _token();
+    if (token == null) throw Exception('Not authenticated');
+    final data =
+        await _api.get(
+              '/chats/$chatId/access',
+              headers: {'Authorization': 'Bearer $token'},
+            )
+            as Map<String, dynamic>;
+    final cached = _cache.detail(chatId);
+    if (generation != _cache.generation ||
+        !_cache.isLatestAccessRead(chatId, ticket) ||
+        _cache.relationshipChangedSince(current, revision) ||
+        (cached != null && _cache.relationshipChangedSince(cached, revision))) {
+      throw StateError('Stale conversation access');
+    }
+    if (data['id'] != chatId ||
+        !data.containsKey('chat_access') ||
+        !data.containsKey('chat_expires_at') ||
+        data['is_active'] != data['can_send_messages'] ||
+        const [
+          'is_active',
+          'is_blocked',
+          'blocked_by_me',
+          'blocked_me',
+          'other_user_unavailable',
+        ].any((key) => data[key] is! bool)) {
+      throw const FormatException('Incomplete conversation access');
+    }
+    final state = ChatDetail.fromJson(data);
+    if (!state.access.isNew ||
+        state.access.kind == ChatAccessKind.unavailable ||
+        state.canSendMessages != data['can_send_messages']) {
+      throw const FormatException('Invalid conversation access');
+    }
+    final lastMessageAt = DateTime.tryParse(
+      data['last_message_at'] as String? ?? '',
+    );
+    if (cached != null) _cache.remember(cached.withAccessFrom(state));
+    return (state: state, lastMessageAt: lastMessageAt);
   }
 
   /// GET /chats/:id?markRead=true — chat detail + messages.
@@ -334,12 +390,55 @@ class ChatRepository {
       body['reply_to_id'] = replyToId.trim();
     }
 
-    Future<dynamic> postMessage(Map<String, dynamic> payload) {
-      return _api.post(
-        '/chats/$chatId/messages',
-        headers: {'Authorization': 'Bearer $token'},
-        body: payload,
-      );
+    final path = '/chats/$chatId/messages';
+    final headers = {'Authorization': 'Bearer $token'};
+    Future<dynamic> postMessage(Map<String, dynamic> payload) async {
+      try {
+        return await _api.post(path, headers: headers, body: payload);
+      } catch (error) {
+        final id = payload['client_message_id'];
+        final uncertain =
+            error is TimeoutException ||
+            error is IOException ||
+            error is http.ClientException ||
+            (error is ApiException &&
+                (error.statusCode >= 500 || error.statusCode == 408));
+        if (!uncertain || id is! String || id.isEmpty) rethrow;
+
+        // A missing HTTP acknowledgement doesn't imply a failed write.
+        // Check the sender's receipt, never replay a POST or match by text.
+        for (var attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 800));
+          }
+          if (generation != _cache.generation) break;
+          try {
+            final result = await _api.get(
+              '$path?client_message_id=${Uri.encodeQueryComponent(id)}',
+              headers: headers,
+              timeout: const Duration(seconds: 5),
+            );
+            if (generation != _cache.generation) break;
+            final items = result is Map ? result['items'] : null;
+            if (items is! List) break;
+            if (items.isEmpty) continue;
+            final row = items.first;
+            if (items.length == 1 &&
+                row is Map<String, dynamic> &&
+                row['chat_id'] == chatId &&
+                row['client_message_id'] == id &&
+                row['id'] is String &&
+                (row['id'] as String).isNotEmpty) {
+              return row;
+            }
+            break;
+          } catch (_) {
+            // Keep the original error if the status check is unavailable.
+            break;
+          }
+        }
+        rethrow;
+      }
     }
 
     try {
@@ -357,7 +456,10 @@ class ChatRepository {
           clientMessageId != null && clientMessageId.trim().isNotEmpty;
       final shouldRetryWithoutClientMessageId =
           hasClientMessageId &&
-          e.toString().toLowerCase().contains('client_message_id');
+          e.statusCode == 400 &&
+          e.toString().toLowerCase().contains(
+            'client_message_id should not exist',
+          );
       if (!shouldRetryWithoutClientMessageId) rethrow;
 
       final fallbackBody = Map<String, dynamic>.from(body)

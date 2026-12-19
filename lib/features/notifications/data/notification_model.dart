@@ -14,6 +14,15 @@ class NotificationModel {
   final DateTime createdAt;
   final String? dedupeKey;
 
+  // The server validates pending requests against the current relationship.
+  // Only permanent requests stay in the inbox beyond the history window.
+  bool inInboxAt(DateTime now) =>
+      type != 'new_message' &&
+      (type == 'liked_you' ||
+          type == 'interested' ||
+          type == 'connect_requested' ||
+          !createdAt.isBefore(now.subtract(const Duration(days: 30))));
+
   bool get isSocialNotice => socialNotificationKinds.contains(type);
   SocialNoticeRef? get socialNotice => SocialNoticeRef.parse(id, type, data);
 

@@ -66,15 +66,25 @@ class _Notifications extends NotificationRepository {
   ];
   Future<void> Function() receipt = () async {};
   @override
-  Future<List<NotificationModel>> getNotifications({int limit = 50}) {
+  Future<List<NotificationModel>> getNotifications({
+    int limit = 50,
+    NotificationModel? before,
+  }) {
+    cursor = before;
     calls++;
     return read();
   }
 
+  NotificationModel? cursor;
+  final seen = <String>{};
+  int remaining = 0;
   @override
-  Future<void> markAllAsRead() {
+  Future<NoticeReceipt> markVisibleAsRead(List<NotificationModel> items) async {
     receipts++;
-    return receipt();
+    final ids = items.map((n) => n.id).toSet();
+    seen.addAll(ids);
+    await receipt();
+    return (updatedIds: ids, unreadCount: remaining);
   }
 }
 
@@ -650,6 +660,116 @@ void main() {
     },
   );
 
+  testWidgets(
+    'old pending friendships survive the window, other old rows and DMs stay unread',
+    (tester) async {
+      final old = DateTime.now().subtract(const Duration(days: 150));
+      final repo = _Notifications()
+        ..read = () async => [
+          for (final kind in [
+            'connect_requested',
+            'liked_you',
+            'report_update',
+            'interest_requested',
+            'match_created',
+          ])
+            NotificationModel(
+              id: kind,
+              type: kind,
+              title: kind,
+              body: 'test',
+              createdAt: old,
+              data: kind == 'connect_requested' ? noticeData(kind) : null,
+            ),
+          NotificationModel(
+            id: 'dm',
+            type: 'new_message',
+            title: 'chat',
+            body: 'text',
+            createdAt: DateTime.now(),
+          ),
+          _item('venue-only', venue: 'abc'),
+        ];
+      await tester.pumpWidget(_page(_Auth(), repo, _Matches()));
+      await tester.pumpAndSettle();
+      expect(repo.seen, {'connect_requested', 'liked_you'});
+      expect(find.text('report_update'), findsNothing);
+      expect(find.text('venue-only'), findsNothing);
+      expect(find.text('chat'), findsNothing);
+      expect(find.text('Sent you a connection request.'), findsWidgets);
+    },
+  );
+
+  testWidgets(
+    'only on-screen rows are acknowledged and the server count is preserved',
+    (tester) async {
+      final now = DateTime.now();
+      final rows = List.generate(
+        24,
+        (i) => NotificationModel(
+          id: 'row-$i',
+          type: 'report_update',
+          title: 'Notice $i',
+          body: 'Update',
+          createdAt: now.subtract(Duration(minutes: i)),
+        ),
+      );
+      final repo = _Notifications()..remaining = 12;
+      repo.read = () async => rows;
+      final counts = <int>[];
+      await tester.pumpWidget(
+        _page(_Auth(), repo, _Matches(), unread: counts.add),
+      );
+      await tester.pumpAndSettle();
+      expect(repo.seen, contains('row-0'));
+      expect(repo.seen, isNot(contains('row-23')));
+      expect(counts.last, 12);
+      await tester.drag(find.byType(ListView), const Offset(0, -4000));
+      await tester.pumpAndSettle();
+      expect(repo.seen, contains('row-23'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('a request after the first 50 rows remains accessible', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final first = List.generate(
+      50,
+      (i) => NotificationModel(
+        id: 'row-$i',
+        type: 'report_update',
+        title: 'Notice $i',
+        body: 'Update',
+        isRead: true,
+        createdAt: now.subtract(Duration(minutes: i)),
+      ),
+    );
+    final repo = _Notifications()..read = () async => first;
+    await tester.pumpWidget(_page(_Auth(), repo, _Matches()));
+    await tester.pumpAndSettle();
+    expect(repo.receipts, 0);
+    repo.read = () async => [
+      NotificationModel(
+        id: 'last',
+        type: 'liked_you',
+        title: 'Pending sender',
+        body: '',
+        createdAt: now.subtract(const Duration(days: 80)),
+      ),
+    ];
+    await tester.scrollUntilVisible(find.text('Load more'), 400);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Load more'));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView), const Offset(0, -400));
+    await tester.pumpAndSettle();
+    expect(repo.cursor?.id, 'row-49');
+    expect(find.text('Pending sender'), findsOneWidget);
+    expect(repo.seen, {'last'});
+  });
+
   testWidgets('a legacy interest is presented as a pending Connect request', (
     tester,
   ) async {
@@ -716,6 +836,15 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      repo.read = () async => [
+        NotificationModel(
+          id: 'legacy-realtime',
+          type: 'liked_you',
+          title: 'Handan',
+          body: 'Interested in you',
+          createdAt: DateTime.now(),
+        ),
+      ];
       for (final event in ['notification.created', 'notification.updated']) {
         events.add(
           NotificationRealtimeEnvelope(

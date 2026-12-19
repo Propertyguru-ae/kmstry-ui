@@ -63,7 +63,8 @@ class ConnectCommand {
 /// No probing, capability header or fallback mutation enables the backend.
 class ConnectRepository {
   ConnectRepository({ApiClient? api, Future<String?> Function()? tokenProvider})
-    : _api = api ?? ApiClient(),
+    : // Allow the server's 15s transaction and 5s pool wait before reporting a lost response.
+      _api = api ?? ApiClient(postTimeout: const Duration(seconds: 22)),
       _token = tokenProvider ?? SecureStorage.getAccessToken;
   final ApiClient _api;
   final Future<String?> Function() _token;
@@ -101,6 +102,7 @@ class ConnectRepository {
     final startedScope = scope;
     final data = await _api.get(
       _path(target),
+      timeout: const Duration(seconds: 22),
       headers: await _headers(startedScope),
     );
     if (scope != startedScope) throw RequestSessionChanged();

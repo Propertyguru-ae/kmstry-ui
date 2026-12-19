@@ -14,12 +14,14 @@ import 'public_content_permission.dart';
 class ApiClient {
   ApiClient({
     http.Client? client,
+    this.postTimeout = const Duration(seconds: 10),
     Future<Map<String, String>> Function({bool forceRefresh})?
     appCheckHeaderProvider,
   }) : _client = client ?? http.Client(),
        _appCheckHeaderProvider =
            appCheckHeaderProvider ?? AppRequestHeaders.appCheck;
 
+  final Duration postTimeout;
   final http.Client _client;
   final Future<Map<String, String>> Function({bool forceRefresh})
   _appCheckHeaderProvider;
@@ -297,7 +299,7 @@ class ApiClient {
       await session.currentToken();
       final response = await _client
           .post(url, headers: merged, body: jsonEncode(body ?? {}))
-          .timeout(const Duration(seconds: 10));
+          .timeout(postTimeout);
 
       session.check();
       _noteResponse(response);
@@ -311,7 +313,7 @@ class ApiClient {
           merged,
           (h) => _client
               .post(url, headers: h, body: jsonEncode(body ?? {}))
-              .timeout(const Duration(seconds: 10)),
+              .timeout(postTimeout),
           session,
         );
       }

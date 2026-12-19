@@ -84,6 +84,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   PersonalAvatarSelection _avatarSelection = const PersonalAvatarSelection();
   int _userLoadRequest = 0;
   int _unreadNotificationCount = 0;
+  int _notificationRevision = 0;
   int _unreadDmCount = 0;
   final NotificationRepository _notificationRepo = NotificationRepository();
   final NotificationRealtimeService _notificationRealtime =
@@ -343,17 +344,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _loadUnreadNotificationCount() async {
+    final revision = ++_notificationRevision;
+    final scope = _notificationRepo.scope;
+    bool current() =>
+        mounted &&
+        revision == _notificationRevision &&
+        scope == _notificationRepo.scope;
     try {
       final count = await _notificationRepo.getUnreadCount();
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _unreadNotificationCount = count);
     } catch (_) {
+      if (!current()) return;
       try {
         final list = await _notificationRepo.getNotifications(limit: 50);
-        if (!mounted) return;
-        final count = list
-            .where((n) => !n.isRead && n.type != 'new_message')
-            .length;
+        if (!current()) return;
+        final now = DateTime.now();
+        final count = list.where((n) => !n.isRead && n.inInboxAt(now)).length;
         setState(() => _unreadNotificationCount = count);
       } catch (_) {}
     }
@@ -457,15 +464,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       }
       switch (envelope.event) {
         case 'notification.created':
-          if (!_applyNotificationUnreadPatch(envelope.payload)) {
-            final type = _readStringField(envelope.payload, const ['type']);
-            if (type != 'new_message') {
-              setState(() {
-                _unreadNotificationCount += 1;
-              });
-            }
-          }
-          return;
         case 'friendship.changed':
         case 'social.relationship.changed':
         case 'notification.invalidated':
@@ -550,6 +548,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (unread == null) return false;
     if (!mounted) return true;
     setState(() {
+      _notificationRevision++;
       _unreadNotificationCount = unread < 0 ? 0 : unread;
     });
     return true;
@@ -1128,6 +1127,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return NotificationUnreadScope(
       unreadCount: _unreadNotificationCount,
       updateUnreadCount: (count) {
+        _notificationRevision++;
         if (_unreadNotificationCount != count) {
           setState(() => _unreadNotificationCount = count);
         }

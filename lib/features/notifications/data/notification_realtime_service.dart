@@ -17,7 +17,10 @@ class NotificationRealtimeEnvelope {
   bool get requiresSourceRefresh {
     final item = payload['notification'];
     final type = item is Map ? item['type'] : payload['type'];
-    return isConnectionNotice || socialNotificationKinds.contains(type);
+    return isConnectionNotice ||
+        type == 'liked_you' ||
+        type == 'interested' ||
+        socialNotificationKinds.contains(type);
   }
 
   const NotificationRealtimeEnvelope({

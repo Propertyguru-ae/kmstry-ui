@@ -430,7 +430,13 @@ class ChatRealtimeService {
     }
 
     if (event == 'social.relationship.changed') {
-      FriendshipChanges.invalidated(payload['otherUserId']?.toString() ?? '');
+      FriendshipChanges.invalidated(
+        payload['otherUserId']?.toString() ?? '',
+        eventId: normalizedEventId,
+        pairVersion: payload['pairVersion'] is int
+            ? payload['pairVersion'] as int
+            : null,
+      );
     }
     if (event == 'friendship.changed') {
       final peer = payload['otherUserId']?.toString() ?? '';

@@ -50,6 +50,16 @@ class Repo extends ChatRepository {
   int reads = 0;
   @override
   Future<List<ChatListItem>> getChats() async => targets;
+  int accessReads = 0;
+  @override
+  Future<({ChatDetail state, DateTime? lastMessageAt})> getChatAccess(
+    ChatDetail current,
+  ) async {
+    accessReads++;
+    final detail = await getChat(current.id, markRead: false);
+    return (state: detail.copyWith(messages: []), lastMessageAt: null);
+  }
+
   @override
   Future<ChatDetail> getChat(
     String chatId, {
@@ -312,6 +322,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 31));
     await tester.pumpAndSettle();
+    expect(repo.accessReads, 1);
     expect(repo.reads, 2);
     expect(find.byType(TextField), findsNothing);
     expect(find.text('Preserved conversation'), findsOneWidget);
@@ -326,10 +337,10 @@ void main() {
       await tester.pump(const Duration(seconds: 31));
       await tester.pumpAndSettle();
       expect(find.byType(TextField), findsNothing);
-      expect(
-        find.byKey(const ValueKey('chat-access-checking')),
-        findsOneWidget,
-      );
+      expect(find.byKey(const ValueKey('chat-access-failed')), findsOneWidget);
+      expect(find.text('Could not confirm messaging access'), findsOneWidget);
+      expect(find.text('Refresh'), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-access-progress')), findsNothing);
       await close(tester);
     },
   );
@@ -368,6 +379,50 @@ void main() {
       await close(tester);
     },
   );
+
+  for (final dark in [false, true]) {
+    testWidgets(
+      'pending access uses a passive composer in ${dark ? 'dark' : 'light'} mode',
+      (tester) async {
+        final repo = Repo(detail('connection'));
+        repo.rememberChat(repo.current);
+        final pending = Completer<ChatDetail>();
+        repo.nextRead = pending;
+        await open(
+          tester,
+          repo,
+          dark: dark,
+          width: 320,
+          height: 568,
+          scale: 1.6,
+        );
+        final progress = find.byKey(const ValueKey('chat-access-progress'));
+        expect(tester.getSize(progress), const Size.square(18));
+        expect(find.text('Message…'), findsOneWidget);
+        expect(find.text('Checking messaging access'), findsNothing);
+        expect(find.text('Refresh'), findsNothing);
+        expect(find.text('View profile'), findsNothing);
+        expect(find.byType(TextField), findsNothing);
+        expect(find.byTooltip('Gonder'), findsNothing);
+        final add = find.ancestor(
+          of: find.byIcon(Icons.add_rounded),
+          matching: find.byType(IconButton),
+        );
+        expect(tester.widget<IconButton>(add).onPressed, isNull);
+        await tester.tap(find.text('Message…'));
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isFalse);
+        expect(repo.sent, isEmpty);
+        expect(tester.takeException(), isNull);
+        pending.complete(repo.current);
+        await tester.pumpAndSettle();
+        expect(progress, findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+        expect(find.byTooltip('Gonder'), findsOneWidget);
+        await close(tester);
+      },
+    );
+  }
 
   testWidgets('warm cached temporary access cannot send until refreshed', (
     tester,
@@ -543,6 +598,7 @@ void main() {
     (tester) async {
       final repo = Repo(detail('connection'));
       await open(tester, repo);
+      await tester.enterText(find.byType(TextField), 'Saved draft');
       repo.readError = StateError('offline');
       await tester.pump(const Duration(seconds: 31));
       await tester.pumpAndSettle();
@@ -550,9 +606,25 @@ void main() {
       expect(find.text('Could not confirm messaging access'), findsOneWidget);
       expect(find.text('Preserved conversation'), findsOneWidget);
       repo.readError = null;
+      final retry = Completer<ChatDetail>();
+      repo.nextRead = retry;
       await tester.tap(find.text('Refresh'));
+      await tester.pump();
+      expect(find.text('Refresh'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('chat-access-progress')),
+        findsOneWidget,
+      );
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('Saved draft'), findsOneWidget);
+      retry.complete(repo.current);
       await tester.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'Saved draft',
+      );
+      expect(repo.sent, isEmpty);
       await close(tester);
     },
   );

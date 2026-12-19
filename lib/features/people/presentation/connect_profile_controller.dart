@@ -65,6 +65,7 @@ class ConnectProfileController extends ChangeNotifier {
   bool interestFeedback = false;
   bool _interestEnded = false;
   bool _refreshAfterCommand = false;
+  int? _queuedRevision;
   bool _suspended = false;
   bool undoLimitReached = false;
   String? message;
@@ -104,6 +105,7 @@ class ConnectProfileController extends ChangeNotifier {
   }
 
   int? get pairVersion => _read.value?.pairVersion;
+  int? get targetFriendCount => ready ? _read.value?.targetFriendCount : null;
   String? get requestId => _read.value?.connectionRequestId;
   String? get friendshipId => _read.value?.friendshipId;
   ProfileRelationshipState get state => ProfileRelationshipState.fromRead(
@@ -200,7 +202,9 @@ class ConnectProfileController extends ChangeNotifier {
     }
   }
 
-  Future<bool> refresh() async {
+  Future<bool> refresh() => _refresh();
+
+  Future<bool> _refresh({bool sameSessionEvent = false}) async {
     if (!scopeValid || _suspended) return false;
     if (busy) {
       _refreshAfterCommand = true;
@@ -210,13 +214,27 @@ class ConnectProfileController extends ChangeNotifier {
     refreshing = true;
     _notify();
     try {
-      final viewer = await repository.readViewer();
+      // The viewer is scoped to the current account and personal context.
+      // The relationship endpoint reauthorizes both users on every read.
+      final viewer = sameSessionEvent && ready
+          ? _viewer!
+          : await repository.readViewer();
       if (!_current(generation)) return false;
       _viewer = viewer;
       if (hidden || viewer.id.isEmpty) return false;
       final next = await repository.read(target);
       if (!_current(generation)) return false;
       if (!observe(next)) return false;
+      // A lost accept response can be followed by the committed version.
+      // Resolve from authenticated state only, never from a socket hint.
+      final pending = _uncertain;
+      if (pending != null &&
+          pending.action == ConnectAction.accept &&
+          (pairVersion ?? -1) > pending.pairVersion &&
+          _read.value?.connection == ConnectionState.connected) {
+        _uncertain = null;
+        _notice = null;
+      }
       // Legacy requests have no operation receipts. A retry is a READ only;
       // never replay a write against a newly observed request.
       if (_legacyUncertain) {
@@ -245,6 +263,21 @@ class ConnectProfileController extends ChangeNotifier {
         _notify();
       }
     }
+  }
+
+  // Both the command response and the socket describe the same commit.
+  // Keep a newer event received mid-command, but avoid re-reading our own echo.
+  Future<bool> invalidateVersion(int? version) {
+    if (version == null || legacyMode) return invalidate();
+    if (version <= (pairVersion ?? -1) && !hasUncertainResult) {
+      return Future.value(false);
+    }
+    if (!busy) {
+      _needsRefresh = true;
+      return _refresh(sameSessionEvent: true);
+    }
+    if (version > (_queuedRevision ?? -1)) _queuedRevision = version;
+    return Future.value(false);
   }
 
   Future<bool> invalidate() {
@@ -410,7 +443,11 @@ class ConnectProfileController extends ChangeNotifier {
   }
 
   void _refreshIfQueued() {
-    if (_refreshAfterCommand) {
+    final revision = _queuedRevision;
+    _queuedRevision = null;
+    if (_refreshAfterCommand ||
+        (revision != null &&
+            (hasUncertainResult || revision > (pairVersion ?? -1)))) {
       _refreshAfterCommand = false;
       _needsRefresh = true;
       unawaited(refresh());
@@ -520,7 +557,7 @@ class ConnectProfileController extends ChangeNotifier {
         if (command.action == ConnectAction.accept ||
             command.action == ConnectAction.send ||
             command.action == ConnectAction.remove) {
-          FriendshipChanges.invalidated(target);
+          FriendshipChanges.invalidated(target, pairVersion: pairVersion);
         }
       } else {
         message = 'The result is not confirmed. Try again to check it safely.';

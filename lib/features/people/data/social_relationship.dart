@@ -124,6 +124,7 @@ class SocialRelationship {
   final String? targetUserId;
   final bool legacyMode;
   final int? pairVersion;
+  final int? targetFriendCount;
   final DateTime? evaluatedAt;
   final ConnectionState connection;
   final String? connectionSource;
@@ -147,6 +148,7 @@ class SocialRelationship {
     this.targetUserId,
     required this.legacyMode,
     this.pairVersion,
+    this.targetFriendCount,
     this.evaluatedAt,
     required this.connection,
     this.connectionSource,
@@ -294,10 +296,12 @@ class SocialRelationship {
     );
     if (expiresAt != null) _require(expiresAt == visit?.validUntil);
     _require(json['home_stories_eligible'] == durable);
+    final count = json['target_friend_count'];
     return SocialRelationship(
       targetUserId: _string(json['target_user_id']),
       legacyMode: mode == 'legacy',
       pairVersion: revision as int,
+      targetFriendCount: count is int && count >= 0 ? count : null,
       evaluatedAt: evaluatedAt,
       connection: connection,
       connectionSource: source,

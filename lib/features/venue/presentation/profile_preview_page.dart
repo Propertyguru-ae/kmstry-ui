@@ -345,6 +345,11 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       if (!mounted || _connect == null) return;
       if (event.event == 'social.relationship.changed' &&
           event.payload['otherUserId'] == _connect!.target) {
+        // The shared socket already invalidated this profile synchronously.
+        if (_lastRelationshipEvent != null &&
+            event.payload['eventId'] == _lastRelationshipEvent) {
+          return;
+        }
         unawaited(_connect!.invalidate());
       } else if (event.event == 'socket.reconnected') {
         unawaited(_connect!.invalidate());
@@ -392,19 +397,38 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     }
   }
 
+  String? _lastRelationshipEvent;
+  int? _lastProfileChangeVersion;
+
   void _onFriendshipChanged() {
     final change = FriendshipChanges.changes.value;
     if (!mounted || change == null) return;
-    ProfilePreviewPage._actionStateCacheByUserId.remove(change.userId);
-    if (change.userId.isNotEmpty &&
-        change.userId != (_profile?.user.id ?? widget.userId)) {
+    final peer = change.invalidatedPeer ?? change.userId;
+    ProfilePreviewPage._actionStateCacheByUserId.remove(peer);
+    if (peer.isNotEmpty && peer != (_profile?.user.id ?? widget.userId)) {
       return;
     }
     if (_connect != null) {
-      unawaited(_connect!.invalidate());
-      // Relationship controls do not carry profile totals. Read the current
-      // count as well; replayed events must never increment it locally.
-      unawaited(_loadProfile());
+      _lastRelationshipEvent = change.eventId;
+      final version = change.pairVersion;
+      final refreshed = _connect!.invalidateVersion(version);
+      if (version != null && version == _lastProfileChangeVersion) return;
+      _lastProfileChangeVersion = version;
+      // Profile totals require another read of the same pair. Prioritize
+      // access and avoid competing for the pair lock on a live update.
+      if (version == null) {
+        unawaited(_loadProfile());
+      } else {
+        unawaited(
+          refreshed.then((_) async {
+            if (mounted &&
+                _connect?.scopeValid == true &&
+                _lastProfileChangeVersion == version) {
+              await _loadProfile();
+            }
+          }),
+        );
+      }
       return;
     }
     _ignoreMatchedHint = true;
@@ -2209,6 +2233,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   /// Public sosyal istatistikler: arkadaş (match) ve takip edilen venue sayısı.
   /// Sadece rakam gösterilir — başkasının listesine gidilmez.
   Widget _buildPreviewStats(Color onSurface, Color subColor) {
+    final controller = _connect;
     final friendCount =
         _profile?.user.friendCount ?? _publicProfile?.friendCount;
     final followedVenueCount =
@@ -2241,7 +2266,16 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        stat(friendCount ?? 0, 'Friends'),
+        if (controller == null)
+          stat(friendCount ?? 0, 'Friends')
+        else
+          ListenableBuilder(
+            listenable: controller,
+            builder: (_, _) => stat(
+              controller.targetFriendCount ?? friendCount ?? 0,
+              'Friends',
+            ),
+          ),
         const SizedBox(width: 56),
         stat(followedVenueCount ?? 0, 'Venues'),
       ],

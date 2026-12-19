@@ -68,14 +68,31 @@ class _ConnectProfileActionsState extends State<ConnectProfileActions> {
     builder: (context, _) {
       final c = controller;
       if (c.hidden) return const SizedBox.shrink();
+      final state = c.state;
+      final chatId = c.chatId;
+      // Profil önce gelebilir. Oturum doğrulanana kadar Message yerini
+      // korur, ancak sohbet yalnızca doğrulanmış chatId ile açılır.
+      final awaitingViewer =
+          !c.ready &&
+          state.connectionControl == ConnectionControl.connected &&
+          state.messageEnabled &&
+          !c.noticeUnavailable &&
+          c.message == null;
       // Okuma sürerken aksiyonlar yine kapalıdır; yalnız düzen ve görünüm korunur.
       final holding = c.refreshing && !c.busy;
-      if (!holding) _messageShown = c.chatId != null;
+      final showMessage =
+          chatId != null ||
+          awaitingViewer ||
+          (holding &&
+              (_messageShown ||
+                  (state.connectionControl == ConnectionControl.connected &&
+                      state.messageEnabled)));
+      if (!holding) _messageShown = showMessage;
       // Ortak koordinatör bir komutu işlerken ya da durumu yeniden okurken
       // tüm butonlar geçici olarak kilitlenir. Bu kısa süre içinde görünüm
       // değişmez; aksi halde Connect, alttaki Interested'e basınca (ya da tersi)
       // soluklaşıp geri gelerek yanıp söner. Basma yine kapalıdır.
-      final steady = c.busy || c.refreshing;
+      final steady = c.busy || c.refreshing || awaitingViewer;
       final controls = <Widget>[];
       Widget action(
         String label,
@@ -96,7 +113,7 @@ class _ConnectProfileActionsState extends State<ConnectProfileActions> {
                   : c.act(action)
             : null,
       );
-      switch (c.state.connectionControl) {
+      switch (state.connectionControl) {
         case ConnectionControl.connect:
           controls.add(
             action(
@@ -157,11 +174,11 @@ class _ConnectProfileActionsState extends State<ConnectProfileActions> {
           return const SizedBox.shrink();
       }
       // Her durumda tek mavi buton: Connect ya da Accept varken Message sadedir.
-      final messagePrimary = switch (c.state.connectionControl) {
+      final messagePrimary = switch (state.connectionControl) {
         ConnectionControl.connect || ConnectionControl.acceptDecline => false,
         _ => true,
       };
-      final message = c.chatId == null && !(holding && _messageShown)
+      final message = !showMessage
           ? null
           : _ConnectButton(
               label: 'Message',
@@ -171,7 +188,7 @@ class _ConnectProfileActionsState extends State<ConnectProfileActions> {
               keepLook: steady,
               busy: widget.openingChat,
               onPressed:
-                  c.chatId == null || widget.openingChat || c.busy || c.canRetry
+                  chatId == null || widget.openingChat || c.busy || c.canRetry
                   ? null
                   : widget.onMessage,
             );
@@ -205,7 +222,7 @@ class _ConnectProfileActionsState extends State<ConnectProfileActions> {
               ],
             ],
           ),
-          if (c.state.connectionControl == ConnectionControl.acceptDecline &&
+          if (state.connectionControl == ConnectionControl.acceptDecline &&
               message != null) ...[
             const SizedBox(height: 10),
             SizedBox(width: double.infinity, child: message),

@@ -18,6 +18,7 @@ class ChatMemoryCache {
   int relationshipRevision = 0;
   final _relationshipChanges = <String, int>{};
   final _accessReads = <String, int>{};
+  bool hasAccessRead(String chatId) => _accessReads.containsKey(chatId);
   int beginAccessRead(String chatId) =>
       _accessReads.update(chatId, (v) => v + 1, ifAbsent: () => 1);
   bool isLatestAccessRead(String chatId, int ticket) =>

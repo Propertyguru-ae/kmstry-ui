@@ -6,14 +6,12 @@ class ChatAccessNotice extends StatelessWidget {
   const ChatAccessNotice({
     super.key,
     required this.access,
-    this.checking = false,
     this.refreshFailed = false,
     this.expired = false,
     this.onProfile,
     this.onRefresh,
   });
   final ChatAccessSnapshot access;
-  final bool checking;
   final bool refreshFailed;
   final bool expired;
   final VoidCallback? onProfile;
@@ -24,7 +22,7 @@ class ChatAccessNotice extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final temporary = access.kind == ChatAccessKind.temporary && !expired;
     final uncertain =
-        checking || refreshFailed || access.kind == ChatAccessKind.unavailable;
+        refreshFailed || access.kind == ChatAccessKind.unavailable;
     final expiry = access.expiresAt?.toLocal();
     final time = expiry == null
         ? null
@@ -33,9 +31,7 @@ class ChatAccessNotice extends StatelessWidget {
             alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
           );
     final title = uncertain
-        ? (refreshFailed
-              ? 'Could not confirm messaging access'
-              : 'Checking messaging access')
+        ? 'Could not confirm messaging access'
         : temporary
         ? 'Visit chat${time == null ? '' : ' · Ends by $time'}'
         : expired
@@ -51,7 +47,7 @@ class ChatAccessNotice extends StatelessWidget {
       child: Container(
         key: ValueKey(
           uncertain
-              ? 'chat-access-checking'
+              ? 'chat-access-failed'
               : temporary
               ? 'chat-access-temporary'
               : 'chat-access-read-only',

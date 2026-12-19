@@ -56,6 +56,29 @@ class _Repo extends ChatRepository {
   Completer<ChatDetail>? nextRead;
   Object? readError;
 
+  int accessReads = 0;
+  DateTime? lastMessageAt;
+  final cursors = <String?>[];
+
+  @override
+  Future<ChatMessagesPage> getMessagesSince(
+    String chatId, {
+    String? cursor,
+    int limit = 50,
+  }) async {
+    cursors.add(cursor);
+    return const ChatMessagesPage(items: [], nextCursor: null);
+  }
+
+  @override
+  Future<({ChatDetail state, DateTime? lastMessageAt})> getChatAccess(
+    ChatDetail current,
+  ) async {
+    accessReads++;
+    final detail = await getChat(current.id, markRead: false);
+    return (state: detail.copyWith(messages: []), lastMessageAt: lastMessageAt);
+  }
+
   @override
   Future<ChatDetail> getChat(
     String chatId, {
@@ -128,6 +151,38 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('peer message ends typing without an extra stop event', (
+    tester,
+  ) async {
+    final repo = _Repo(_detail('connection'), socket);
+    await open(tester, repo);
+    socket.emitEvent([
+      'typing.start',
+      {'chatId': 'chat', 'userId': 'other'},
+    ]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('is typing'), findsOneWidget);
+    socket.emitEvent([
+      'message.created',
+      {
+        'chatId': 'chat',
+        'message': {
+          'id': 'new-message',
+          'sender_id': 'other',
+          'text': 'New arrival',
+          'message_type': 'text',
+          'created_at': DateTime.now().toUtc().toIso8601String(),
+        },
+      },
+    ]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.textContaining('is typing'), findsNothing);
+    expect(find.text('New arrival'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final access in ['temporary', 'connection']) {
     testWidgets('$access read receipt does not repeatedly reload chat', (
       tester,
@@ -143,6 +198,75 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets(
+    'poll checks only access and recovers a missed message from the last visible time',
+    (tester) async {
+      final repo = _Repo(_detail('connection'), socket);
+      final visible = repo.current.messages.single.createdAt.toUtc();
+      await open(tester, repo);
+      repo.lastMessageAt = visible;
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pumpAndSettle();
+      expect(repo.accessReads, 1);
+      expect(repo.readReceipts, 1);
+      expect(repo.cursors, isEmpty);
+      repo.lastMessageAt = visible.add(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 31));
+      await tester.pumpAndSettle();
+      expect(repo.cursors, [visible.toIso8601String()]);
+      expect(find.text('Existing conversation'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'peer invalidation rechecks open chat once per delivery and unlocks only after confirmation',
+    (tester) async {
+      final repo = _Repo(_detail('connection'), socket);
+      await open(tester, repo);
+      void change(String id, String peer) {
+        socket.emitEvent([
+          'social.relationship.changed',
+          {'eventId': '$id:relationship', 'otherUserId': peer},
+        ]);
+        if (peer == 'other') {
+          socket.emitEvent([
+            'chat.updated',
+            {
+              'eventId': '$id:chat:chat',
+              'chatId': 'chat',
+              'accessChanged': true,
+              'relationshipEventId': '$id:relationship',
+            },
+          ]);
+        }
+      }
+
+      change('unrelated', 'third');
+      await tester.pumpAndSettle();
+      expect(repo.reads, 1);
+      repo.nextRead = Completer<ChatDetail>();
+      change('removed', 'other');
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+      repo.nextRead!.complete(_detail('read_only'));
+      await tester.pumpAndSettle();
+      expect(repo.reads, 2);
+      expect(find.byType(TextField), findsNothing);
+      repo.nextRead = Completer<ChatDetail>();
+      change('restored', 'other');
+      change('restored', 'other');
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+      repo.nextRead!.complete(_detail('connection'));
+      await tester.pumpAndSettle();
+      expect(repo.reads, 3);
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.text('Existing conversation'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'access invalidation still locks and refreshes the current chat',

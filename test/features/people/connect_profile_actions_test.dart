@@ -348,6 +348,52 @@ void main() {
     Color? background(WidgetTester tester, String label) =>
         button(tester, label).style?.backgroundColor?.resolve(<WidgetState>{});
 
+    for (final fixture in ['16-', '17-', '18-']) {
+      testWidgets(
+        '$fixture keeps Connected and Message stable while verifying the viewer',
+        (tester) async {
+          final viewer = Completer<ConnectViewer>();
+          final repo = FakeConnectRepository()..viewerPending = viewer;
+          final controller = ConnectProfileController(
+            target: 'person-b',
+            repository: repo,
+            initial: connectRead(fixture),
+          );
+          final pending = controller.initialize();
+          var opens = 0;
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SizedBox(
+                  width: 360,
+                  child: _OwnedActions(controller, () => opens++),
+                ),
+              ),
+            ),
+          );
+
+          Rect bounds(String label) =>
+              tester.getRect(find.byWidget(button(tester, label)));
+          final connected = bounds('Connected');
+          final message = bounds('Message');
+          expect(connected.width, message.width);
+          expect(connected.right, lessThan(message.left));
+          expect(button(tester, 'Connected').onPressed, isNull);
+          expect(button(tester, 'Message').onPressed, isNull);
+          await tester.tap(find.text('Message'));
+          expect(opens, 0);
+
+          viewer.complete(repo.viewer);
+          await tester.pump();
+          await pending;
+          expect(bounds('Connected'), connected);
+          expect(bounds('Message'), message);
+          await tester.tap(find.text('Message'));
+          expect(opens, 1);
+        },
+      );
+    }
+
     for (final dark in [false, true]) {
       testWidgets('a received request: Accept is the blue one; dark=$dark', (
         tester,

@@ -47,6 +47,55 @@ void main() {
     },
   );
   test(
+    'committed accept echo does not block Message or re-read the pair',
+    () async {
+      await start('04-');
+      repo.pending = Completer();
+      final pending = controller.act(ConnectAction.accept);
+      await controller.invalidateVersion(2);
+      expect(controller.chatId, isNull);
+      repo.pending!.complete(connectRead('16-', version: 2));
+      await pending;
+      await controller.invalidateVersion(2);
+      expect(controller.chatId, 'chat-1');
+      expect(repo.reads, 0);
+    },
+  );
+
+  test(
+    'a fresh authoritative connection resolves a lost acceptance without a replay',
+    () async {
+      await start('04-');
+      repo.failure = TimeoutException('lost response');
+      await controller.act(ConnectAction.accept);
+      expect(controller.canRetry, true);
+      repo.current = connectRead('16-', version: 2);
+      await controller.invalidateVersion(2);
+      expect(controller.canRetry, false);
+      expect(controller.message, isNull);
+      expect(controller.chatId, 'chat-1');
+      expect(repo.commands, hasLength(1));
+    },
+  );
+
+  test(
+    'newer removal during acceptance wins over the older response',
+    () async {
+      await start('04-');
+      repo.pending = Completer();
+      final pending = controller.act(ConnectAction.accept);
+      await controller.invalidateVersion(3);
+      repo.current = connectRead('01-', version: 3);
+      repo.pending!.complete(connectRead('16-', version: 2));
+      await pending;
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.chatId, isNull);
+      expect(controller.pairVersion, 3);
+      expect(repo.reads, 1);
+    },
+  );
+
+  test(
     'timeout retry retains exact operation, revision, request and action',
     () async {
       await start('04-');

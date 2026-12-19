@@ -93,6 +93,44 @@ void main() {
         .controller;
   }
 
+  for (final removing in [false, true]) {
+    testWidgets(
+      'confirmed ${removing ? "removal" : "acceptance"} updates Friends before slow profile data',
+      (tester) async {
+        final profiles = _Profiles()
+          ..state = connectRead(removing ? '17-' : '04-', version: 1)
+          ..friendCount = removing ? 4 : 2;
+        final response = SocialRelationshipRead.fromPayload(
+          connectPayload(removing ? '22-' : '17-', version: 2)
+            ..['target_friend_count'] = 3,
+          surface: RelationshipSurface.profile,
+          targetUserId: 'person-b',
+        );
+        final repo = FakeInterestRepository()
+          ..next = response
+          ..current = response;
+        final controller = await pump(tester, repo, profiles);
+        final slow = Completer<PublicUserProfile>();
+        profiles.pendingReads.add(slow);
+        await controller.act(
+          removing ? ConnectAction.remove : ConnectAction.accept,
+        );
+        await tester.pump();
+        expectFriendCount(3);
+        FriendshipChanges.invalidated('person-b', pairVersion: 2);
+        await tester.pump();
+        expectFriendCount(3);
+        profiles
+          ..state = response
+          ..friendCount = 3;
+        slow.complete(profiles.snapshot('person-b'));
+        await tester.pumpAndSettle();
+        expectFriendCount(3);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
   testWidgets('accept refreshes the open profile count from the server', (
     tester,
   ) async {
@@ -113,6 +151,35 @@ void main() {
     expect(profiles.reads, 2);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'open Requested profile switches to Connected and Message for the correct peer',
+    (tester) async {
+      final profiles = _Profiles()..state = connectRead('03-', version: 1);
+      final repo = FakeInterestRepository()
+        ..current = connectRead('17-', version: 2);
+      await pump(tester, repo, profiles);
+      expect(find.text('Requested'), findsOneWidget);
+      FriendshipChanges.invalidated('third', eventId: 'unrelated');
+      await tester.pumpAndSettle();
+      expect(repo.reads, 0);
+      profiles
+        ..state = repo.current
+        ..friendCount = 1;
+      FriendshipChanges.invalidated(
+        'person-b',
+        eventId: 'accepted',
+        pairVersion: 2,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Requested'), findsNothing);
+      expect(find.text('Connected'), findsOneWidget);
+      expect(find.text('Message'), findsOneWidget);
+      expectFriendCount(1);
+      expect(repo.reads, 1);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets(
     'repeated relationship invalidations refresh counts without incrementing them',

@@ -58,7 +58,15 @@ class _NotificationPageState extends State<NotificationPage>
   String? _error;
   String _activeContextType = 'PERSONAL';
   String? _activeVenueId;
-  static const int _daysWindow = 30;
+  static const _pageSize = 50;
+  NotificationModel? _nextPage;
+  final _viewport = GlobalKey();
+  final _unreadRows = <String, GlobalKey>{};
+  bool _receiptScheduled = false;
+  bool _checkAfterReceipt = false;
+  int? _snapshotGeneration;
+  String? _snapshotVenue;
+
   StreamSubscription<NotificationRealtimeEnvelope>? _eventsSub;
   StreamSubscription<ChatRealtimeConnectionState>? _stateSub;
   Future<void>? _readFlight;
@@ -100,7 +108,7 @@ class _NotificationPageState extends State<NotificationPage>
     }
   }
 
-  Future<void> _loadNotifications() {
+  Future<void> _loadNotifications({NotificationModel? before}) {
     if (!mounted) return Future.value();
     final existing = _readFlight;
     if (existing != null) return existing;
@@ -108,7 +116,7 @@ class _NotificationPageState extends State<NotificationPage>
     read =
         PerformanceDiagnostics.pageLoad(
           PerformancePage.notifications,
-          () => _loadNotificationsUnmeasured(),
+          () => _loadNotificationsUnmeasured(before),
           isMounted: () => mounted,
         ).whenComplete(() {
           if (identical(_readFlight, read)) _readFlight = null;
@@ -120,7 +128,7 @@ class _NotificationPageState extends State<NotificationPage>
     return _readFlight = read;
   }
 
-  Future<void> _loadNotificationsUnmeasured() async {
+  Future<void> _loadNotificationsUnmeasured(NotificationModel? before) async {
     final generation = PendingPublicMediaService.instance.sessionGeneration;
     final venueId = VenueSession.instance.venueId;
     _eventsDuringRead.clear();
@@ -133,7 +141,7 @@ class _NotificationPageState extends State<NotificationPage>
       // retains its fallback, but account/context validation must succeed.
       final results = await Future.wait<Object>([
         _authRepo.getMe(),
-        _repo.getNotifications(limit: 50),
+        _repo.getNotifications(limit: _pageSize, before: before),
         _optionalMatches(),
       ]);
       if (!_currentRead(generation, venueId) || _reloadAfterRead) return;
@@ -158,9 +166,10 @@ class _NotificationPageState extends State<NotificationPage>
           if (m.userId.isNotEmpty) m.userId: m,
       };
 
-      final asRead = list
+      final now = DateTime.now();
+      final visible = list
           .where(_isVisibleForCurrentContext)
-          .where((n) => n.type != 'new_message')
+          .where((n) => n.inInboxAt(now))
           .map(
             (n) => NotificationModel(
               id: n.id,
@@ -184,9 +193,20 @@ class _NotificationPageState extends State<NotificationPage>
       setState(() {
         // A realtime event received while the snapshot was in flight must not
         // disappear when that older snapshot finishes.
-        final merged = {for (final n in asRead) n.id: n};
+        final merged = {
+          if (before != null &&
+              _snapshotGeneration == generation &&
+              _snapshotVenue == venueId)
+            for (final n in _list) n.id: n,
+          for (final n in visible) n.id: n,
+        };
+        _snapshotGeneration = generation;
+        _snapshotVenue = venueId;
+        _nextPage = list.length == _pageSize ? list.last : null;
+        if (before == null) _unreadRows.clear();
         for (final n in _eventsDuringRead.values) {
-          if (_isVisibleForCurrentContext(n) &&
+          if (n.inInboxAt(now) &&
+              _isVisibleForCurrentContext(n) &&
               !_isStaleInterestedAfterMatch(n)) {
             merged[n.id] = n;
           }
@@ -195,9 +215,7 @@ class _NotificationPageState extends State<NotificationPage>
           ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
         _loading = false;
       });
-      // Painting the list never waits for the read-receipt write. The bell is
-      // only cleared after a successful server acknowledgment, not on failure.
-      unawaited(_markVisibleRead(generation, venueId));
+      _scheduleReceipt();
     } catch (e) {
       if (!_currentRead(generation, venueId)) return;
       setState(() {
@@ -215,27 +233,69 @@ class _NotificationPageState extends State<NotificationPage>
     }
   }
 
-  Future<void> _markVisibleRead(int generation, String? venueId) {
-    if (!_currentRead(generation, venueId)) return Future.value();
-    final existing = _markReadFlight;
-    if (existing != null) return existing;
-    final visibleIds = _list.map((n) => n.id).toSet();
+  // ListView builds rows beyond the viewport. Only acknowledge rows
+  // actually painted on the current route, including after scrolling.
+  void _scheduleReceipt() {
+    if (_receiptScheduled) return;
+    _receiptScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _receiptScheduled = false;
+      final generation = _snapshotGeneration;
+      final venueId = _snapshotVenue;
+      if (generation == null ||
+          !_currentRead(generation, venueId) ||
+          _loading ||
+          ModalRoute.of(context)?.isCurrent == false ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused) {
+        return;
+      }
+      if (_markReadFlight != null) {
+        _checkAfterReceipt = true;
+        return;
+      }
+      final viewport = _viewport.currentContext?.findRenderObject();
+      if (viewport is! RenderBox || !viewport.hasSize) return;
+      final bounds = Offset.zero & viewport.size;
+      final visible = <NotificationModel>[];
+      for (final n in _list) {
+        if (n.isRead) continue;
+        final row = _unreadRows[n.id]?.currentContext?.findRenderObject();
+        if (row is! RenderBox || !row.attached || !row.hasSize) continue;
+        final origin = row.localToGlobal(Offset.zero, ancestor: viewport);
+        if (bounds.overlaps(origin & row.size)) visible.add(n);
+      }
+      if (visible.isNotEmpty) {
+        unawaited(_markVisibleRead(generation, venueId, visible));
+      }
+    });
+  }
+
+  Future<void> _markVisibleRead(
+    int generation,
+    String? venueId,
+    List<NotificationModel> visible,
+  ) {
+    final versions = {for (final item in visible) item.id: item.createdAt};
     final unreadRevision = _unreadEventRevision;
     late final Future<void> read;
     read =
         (() async {
           try {
-            await _repo.markAllAsRead();
+            final receipt = await _repo.markVisibleAsRead(visible);
             if (!mounted || !_currentRead(generation, venueId)) return;
             // A realtime count (including a newly arrived notification) is newer
             // than our local receipt assumption; never overwrite it with zero.
             if (unreadRevision == _unreadEventRevision) {
-              NotificationUnreadScope.of(context)?.updateUnreadCount(0);
+              NotificationUnreadScope.of(
+                context,
+              )?.updateUnreadCount(receipt.unreadCount);
             }
             setState(() {
               _list = _list
                   .map(
-                    (n) => !visibleIds.contains(n.id)
+                    (n) =>
+                        !receipt.updatedIds.contains(n.id) ||
+                            versions[n.id] != n.createdAt
                         ? n
                         : NotificationModel(
                             id: n.id,
@@ -258,6 +318,11 @@ class _NotificationPageState extends State<NotificationPage>
           }
         })().whenComplete(() {
           if (identical(_markReadFlight, read)) _markReadFlight = null;
+          if (_checkAfterReceipt && mounted) {
+            _checkAfterReceipt = false;
+            _scheduleReceipt();
+            WidgetsBinding.instance.ensureVisualUpdate();
+          }
         });
     return _markReadFlight = read;
   }
@@ -348,13 +413,16 @@ class _NotificationPageState extends State<NotificationPage>
     // via unreadCount field above; nothing to insert into the list.
     if (notificationMap['id'] == null) return true;
     final model = NotificationModel.fromJson(notificationMap);
-    if (model.type == 'match_created' || model.isSocialNotice) {
+    if (model.type == 'match_created' ||
+        model.type == 'liked_you' ||
+        model.type == 'interested' ||
+        model.isSocialNotice) {
       if (_readFlight != null) _reloadAfterRead = true;
       return false; // Refresh from the same visibility rule as the badge.
     }
     // 'system' type entries are internal signals, not displayable notifications.
     if (model.type == 'system') return true;
-    if (model.type == 'new_message') return true;
+    if (!model.inInboxAt(DateTime.now())) return true;
     // Context validation may still be pending on first opening. Buffer the
     // event now, then filter it against the validated context before painting.
     if (_readFlight != null) _eventsDuringRead[model.id] = model;
@@ -371,6 +439,7 @@ class _NotificationPageState extends State<NotificationPage>
       }
       _list.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     });
+    _scheduleReceipt();
     return true;
   }
 
@@ -1006,10 +1075,7 @@ class _NotificationPageState extends State<NotificationPage>
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final now = DateTime.now();
-    final cutoff = now.subtract(const Duration(days: _daysWindow));
-    final recentList = _list
-        .where((n) => !n.createdAt.isBefore(cutoff))
-        .toList();
+    final recentList = _list.where((n) => n.inInboxAt(now)).toList();
     if (_loading && _list.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -1037,20 +1103,42 @@ class _NotificationPageState extends State<NotificationPage>
         ),
       );
     }
-    if (recentList.isEmpty) {
+    if (recentList.isEmpty && _nextPage == null) {
       return _NotificationsEmptyState(
         isDark: theme.brightness == Brightness.dark,
       );
     }
     return RefreshIndicator(
       onRefresh: _loadNotifications,
-      child: ListView.builder(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        itemCount: recentList.length,
-        itemBuilder: (context, index) {
-          final n = recentList[index];
-          return _buildNotificationItem(n);
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification is ScrollEndNotification) _scheduleReceipt();
+          return false;
         },
+        child: SizedBox.expand(
+          key: _viewport,
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            itemCount: recentList.length + (_nextPage == null ? 0 : 1),
+            itemBuilder: (context, index) {
+              if (index == recentList.length) {
+                return TextButton(
+                  onPressed: _loading
+                      ? null
+                      : () => _loadNotifications(before: _nextPage),
+                  child: Text(_error == null ? 'Load more' : 'Retry'),
+                );
+              }
+              final n = recentList[index];
+              final child = _buildNotificationItem(n);
+              if (n.isRead) return child;
+              return SizedBox(
+                key: _unreadRows.putIfAbsent(n.id, () => GlobalKey()),
+                child: child,
+              );
+            },
+          ),
+        ),
       ),
     );
   }

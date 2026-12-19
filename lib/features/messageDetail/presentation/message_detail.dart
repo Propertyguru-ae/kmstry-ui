@@ -165,7 +165,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
             _accessVerified = false;
             _stopComposing();
           });
-          unawaited(_loadChat(silent: true, preserveScroll: true));
+          unawaited(
+            _loadChat(silent: true, preserveScroll: true, accessOnly: true),
+          );
         },
       );
     }
@@ -179,7 +181,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         _scheduleAccessChecks();
         return;
       }
-      unawaited(_loadChat(silent: true, preserveScroll: true));
+      unawaited(
+        _loadChat(silent: true, preserveScroll: true, accessOnly: true),
+      );
     });
   }
 
@@ -198,7 +202,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       _chat = _chat?.copyWith(canSendMessages: false);
       _stopComposing();
     });
-    unawaited(_loadChat(silent: true, preserveScroll: true));
+    unawaited(_loadChat(silent: true, preserveScroll: true, accessOnly: true));
   }
 
   /// Effective chat id: widget.chatId or set after createChat on first send.
@@ -312,19 +316,29 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     }
   }
 
+  bool _viewingProfile = false;
+  String? _lastRelationshipEvent;
+
   void _onFriendshipChanged() {
     final change = FriendshipChanges.changes.value;
     if (!mounted || !_scopeCurrent || change == null) return;
     final target = widget.otherUserId.isNotEmpty
         ? widget.otherUserId
         : _chat?.otherUser?.id;
-    if (change.userId.isNotEmpty && change.userId != target) return;
+    final peer = change.invalidatedPeer ?? change.userId;
+    if (peer.isNotEmpty &&
+        target != null &&
+        target.isNotEmpty &&
+        peer != target) {
+      return;
+    }
+    _lastRelationshipEvent = change.eventId;
     setState(() {
       _accessVerified = false;
       _chat = _chat?.copyWith(isActive: false, canSendMessages: false);
       _stopComposing();
     });
-    unawaited(_loadChat(silent: true, preserveScroll: true));
+    unawaited(_loadChat(silent: true, preserveScroll: true, accessOnly: true));
   }
 
   @override
@@ -412,6 +426,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     if (!mounted || !_scopeCurrent) return;
     final userId = _effectiveOtherUserId;
     if (userId.isEmpty) return;
+    _viewingProfile = true;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => ProfilePreviewPage(
@@ -429,11 +444,14 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         ),
       ),
     );
+    _viewingProfile = false;
     // Profilde block/unblock yapılmış olabilir — dönünce sohbet durumunu
     // (canSendMessages / isBlocked) tazele ki input doğru kilitlensin.
     if (_scopeCurrent) {
       _pauseNewChatAccess();
-      unawaited(_loadChat(silent: true, preserveScroll: true));
+      unawaited(
+        _loadChat(silent: true, preserveScroll: true, accessOnly: true),
+      );
     }
   }
 
@@ -719,6 +737,17 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     });
   }
 
+  // A read receipt or presence event may advance the socket cursor past a
+  // delivery we missed. Only confirmed messages establish the recovery point.
+  DateTime? get _lastConfirmedMessageAt {
+    DateTime? latest;
+    for (final m in _chat!.messages) {
+      if (m.id.startsWith('temp-')) continue;
+      if (latest == null || m.createdAt.isAfter(latest)) latest = m.createdAt;
+    }
+    return latest;
+  }
+
   Future<void> _catchUpMessages() async {
     final cid = _chatId;
     if (!_scopeCurrent || cid == null || cid.isEmpty) return;
@@ -730,7 +759,8 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       final wasAtBottom = _isNearBottom();
       var insertedAny = false;
 
-      String? cursor = _lastCursor?.toUtc().toIso8601String();
+      final since = _newChatAccess ? _lastConfirmedMessageAt : _lastCursor;
+      String? cursor = since?.toUtc().toIso8601String();
       var loops = 0;
       while (loops < 6) {
         loops += 1;
@@ -810,7 +840,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       case 'socket.reconnected':
         if (_newChatAccess) {
           _pauseNewChatAccess();
-          unawaited(_loadChat(silent: true, preserveScroll: true));
+          unawaited(
+            _loadChat(silent: true, preserveScroll: true, accessOnly: true),
+          );
         }
         unawaited(_catchUpMessages());
         return;
@@ -822,6 +854,10 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         );
         _mergeOrInsertMessage(message);
         if (!_isMessageSentByMe(message)) {
+          // A delivered message ends the peer's typing indicator. Failed
+          // sends and older clients still have the timeout/stop fallback.
+          _remoteTypingTimeout?.cancel();
+          if (_isOtherTyping) setState(() => _isOtherTyping = false);
           _scheduleReadReceipt();
           // Kullanıcı yukarıda geçmişi okuyorsa yeni gelen mesajı FAB rozetinde say.
           if (_conversationReversed &&
@@ -879,9 +915,16 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         // markChatRead also emits chat.updated for the unread badge. Reloading
         // on that list-only event creates a GET -> read -> update -> GET loop.
         // Access invalidations are explicitly tagged by the social lifecycle.
-        if (_newChatAccess && payload['accessChanged'] == true) {
+        final alreadyChecking =
+            _lastRelationshipEvent != null &&
+            payload['relationshipEventId'] == _lastRelationshipEvent;
+        if (_newChatAccess &&
+            payload['accessChanged'] == true &&
+            !alreadyChecking) {
           _pauseNewChatAccess();
-          unawaited(_loadChat(silent: true, preserveScroll: true));
+          unawaited(
+            _loadChat(silent: true, preserveScroll: true, accessOnly: true),
+          );
         }
         _touchCursor(
           _parseIsoDateTime(
@@ -975,6 +1018,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     final current = _chat;
     if (incoming.messageType == 'image' &&
         !incoming.id.startsWith('temp-') &&
+        _isMessageSentByMe(incoming) &&
         incoming.clientMessageId != null &&
         current != null) {
       for (final pending in current.messages) {
@@ -1016,10 +1060,12 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       }
     }
     if (!replaced &&
+        _isMessageSentByMe(incoming) &&
         incoming.clientMessageId != null &&
         incoming.clientMessageId!.isNotEmpty) {
       for (var i = 0; i < messages.length; i++) {
-        if (messages[i].clientMessageId == incoming.clientMessageId) {
+        if (messages[i].id.startsWith('temp-') &&
+            messages[i].clientMessageId == incoming.clientMessageId) {
           messages[i] = incoming;
           replaced = true;
           break;
@@ -1034,7 +1080,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       _chat = current.copyWith(messages: messages);
     });
     _repo.rememberChat(_chat!);
-    _touchCursor(incoming.createdAt);
+    if (!incoming.id.startsWith('temp-')) _touchCursor(incoming.createdAt);
     if (shouldScroll) _scrollToBottom(animated: true);
   }
 
@@ -1089,6 +1135,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
   }
 
   Future<void> _loadChat({
+    bool accessOnly = false,
     bool silent = false,
     bool preserveScroll = false,
   }) async {
@@ -1096,6 +1143,18 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     final cid = _chatId;
     if (cid == null) return;
     final request = ++_chatLoadRequest;
+    // A profile can trigger several invalidations. Keep writing locked and
+    // verify once when the profile closes, instead of competing with its reads.
+    if (_viewingProfile && silent) return;
+    // A retry is in progress. Do not leave a second Refresh action enabled.
+    if (_newChatAccess &&
+        (_accessRefreshFailed ||
+            _chat!.access.kind == ChatAccessKind.unavailable)) {
+      setState(() {
+        _accessVerified = false;
+        _accessRefreshFailed = false;
+      });
+    }
     final isInitialLoad = _chat == null;
     // silent: mevcut mesajları ekranda tutarak arka planda tazele (resume'da
     // spinner flicker'ı olmasın). Sadece ilk yüklemede tam loading gösterilir.
@@ -1107,6 +1166,32 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       });
     }
     try {
+      if (accessOnly && _newChatAccess && !_loading) {
+        final snapshot = await _repo.getChatAccess(_chat!);
+        if (!_scopeCurrent || request != _chatLoadRequest || _chat == null) {
+          return;
+        }
+        if (!snapshot.state.access.isNew || snapshot.state.id != cid) {
+          throw StateError('Missing social chat access');
+        }
+        setState(() {
+          _chat = _chat!.withAccessFrom(snapshot.state);
+          _accessVerified = true;
+          _accessRefreshFailed = false;
+          if (!_canWrite) {
+            _isOtherOnline = false;
+            _stopComposing();
+          }
+        });
+        _scheduleAccessChecks();
+        // Recover missed deliveries without fetching history on every poll.
+        final last = snapshot.lastMessageAt;
+        final confirmed = _lastConfirmedMessageAt;
+        if (last != null && (confirmed == null || last.isAfter(confirmed))) {
+          unawaited(_catchUpMessages());
+        }
+        return;
+      }
       // Reading messages must not wait for the separate multi-query read receipt.
       final timer = Stopwatch()..start();
       var detail = await _repo.getChat(cid, markRead: false, take: 30);
@@ -1133,6 +1218,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
                       !detail.messages.any(
                         (confirmed) =>
                             m.clientMessageId != null &&
+                            _isMessageSentByMe(confirmed) &&
                             confirmed.clientMessageId == m.clientMessageId,
                       ),
                 )
@@ -1305,7 +1391,11 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
     _messageController.clear();
     if (replyTarget != null) setState(() => _replyingTo = null);
-    _emitTypingStopIfNeeded();
+    // Do not queue a separate typing.stop ahead of the message on the same
+    // server-side relationship lock. The receiver handles message.created.
+    _typingStartDebounce?.cancel();
+    _typingStopDebounce?.cancel();
+    _typingStartSent = false;
 
     final clientMessageId = _nextClientMessageId();
     final optimisticTempId = 'temp-$clientMessageId';
@@ -1349,7 +1439,9 @@ class _MessageDetailPageState extends State<MessageDetailPage>
       _mergeOrInsertMessage(sentMessage);
     } catch (e) {
       debugPrint('❌ sendMessage error: $e');
-      if (!mounted || !_scopeCurrent) return;
+      if (!mounted || !_scopeCurrent || cid != _chatId) return;
+      // A socket acknowledgement or history refresh can win the HTTP race.
+      if (_chat?.messages.any((m) => m.id == optimisticTempId) != true) return;
       // Blok / inaktif sohbet: retry işe yaramaz → balonu kaldır, metni geri ver,
       // sohbeti tazele (input kilitlensin) ve anlaşılır uyarı göster.
       if (_isBlockedOrInactiveError(e)) {
@@ -5331,12 +5423,17 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         _chat?.blockedByMe != true &&
         _chat?.blockedMe != true &&
         _chat?.otherUserUnavailable != true) {
+      if (!_accessVerified &&
+          !_accessRefreshFailed &&
+          !_visitChatEnded &&
+          _scopeCurrent) {
+        return _buildMessageInput(checking: true);
+      }
       return SafeArea(
         top: false,
         child: ChatAccessNotice(
           access: _chat!.access,
           expired: _visitChatEnded,
-          checking: !_accessVerified && !_visitChatEnded,
           refreshFailed: _accessRefreshFailed && !_visitChatEnded,
           onRefresh: () =>
               unawaited(_loadChat(silent: true, preserveScroll: true)),
@@ -5373,7 +5470,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
     );
   }
 
-  Widget _buildMessageInput() {
+  Widget _buildMessageInput({bool checking = false}) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     const composerBlue = Color(0xFF1A9FE8);
@@ -5395,13 +5492,14 @@ class _MessageDetailPageState extends State<MessageDetailPage>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (_replyingTo != null) _buildReplyPreview(_replyingTo!),
+            if (!checking && _replyingTo != null)
+              _buildReplyPreview(_replyingTo!),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 _buildComposerIconButton(
                   icon: Icons.add_rounded,
-                  onPressed: _openAttachmentSheet,
+                  onPressed: checking ? null : _openAttachmentSheet,
                 ),
                 const SizedBox(width: 6),
                 Expanded(
@@ -5423,33 +5521,57 @@ class _MessageDetailPageState extends State<MessageDetailPage>
                       children: [
                         const SizedBox(width: 14),
                         Expanded(
-                          child: TextField(
-                            controller: _messageController,
-                            onChanged: _onMessageTextChanged,
-                            keyboardType: TextInputType.multiline,
-                            textInputAction: TextInputAction.newline,
-                            minLines: 1,
-                            maxLines: 5,
-                            style: TextStyle(
-                              color: colors.onSurface,
-                              fontSize: 15.5,
-                              height: 1.25,
-                              fontWeight: FontWeight.w500,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: '',
-                              hintStyle: TextStyle(color: _mutedTextColor),
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              filled: false,
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 10,
-                              ),
-                            ),
-                          ),
+                          // No editable control or keyboard while permission is unresolved.
+                          child: checking
+                              ? Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 10,
+                                  ),
+                                  child: Text(
+                                    _messageController.text.isEmpty
+                                        ? 'Message…'
+                                        : _messageController.text,
+                                    key: const ValueKey('chat-access-checking'),
+                                    maxLines: 5,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: _mutedTextColor,
+                                      fontSize: 15.5,
+                                      height: 1.25,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                )
+                              : TextField(
+                                  controller: _messageController,
+                                  onChanged: _onMessageTextChanged,
+                                  keyboardType: TextInputType.multiline,
+                                  textInputAction: TextInputAction.newline,
+                                  minLines: 1,
+                                  maxLines: 5,
+                                  style: TextStyle(
+                                    color: colors.onSurface,
+                                    fontSize: 15.5,
+                                    height: 1.25,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                  decoration: InputDecoration(
+                                    hintText: '',
+                                    hintStyle: TextStyle(
+                                      color: _mutedTextColor,
+                                    ),
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    filled: false,
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 10,
+                                    ),
+                                  ),
+                                ),
                         ),
                         const SizedBox(width: 10),
                       ],
@@ -5460,28 +5582,40 @@ class _MessageDetailPageState extends State<MessageDetailPage>
                 SizedBox(
                   width: 44,
                   height: 44,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: composerBlue,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: composerBlue.withValues(alpha: 0.30),
-                          blurRadius: 12,
-                          offset: const Offset(0, 5),
+                  child: checking
+                      ? const Center(
+                          child: SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(
+                              key: ValueKey('chat-access-progress'),
+                              semanticsLabel: 'Verifying chat access',
+                              strokeWidth: 2,
+                              color: composerBlue,
+                            ),
+                          ),
+                        )
+                      : DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: composerBlue,
+                            shape: BoxShape.circle,
+                            boxShadow: [
+                              BoxShadow(
+                                color: composerBlue.withValues(alpha: 0.30),
+                                blurRadius: 12,
+                                offset: const Offset(0, 5),
+                              ),
+                            ],
+                          ),
+                          child: IconButton(
+                            tooltip: 'Gonder',
+                            icon: const Icon(
+                              Icons.send_rounded,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                            onPressed: _sendMessage,
+                          ),
                         ),
-                      ],
-                    ),
-                    child: IconButton(
-                      tooltip: 'Gonder',
-                      icon: const Icon(
-                        Icons.send_rounded,
-                        color: Colors.white,
-                        size: 20,
-                      ),
-                      onPressed: _sendMessage,
-                    ),
-                  ),
                 ),
               ],
             ),
@@ -5550,7 +5684,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
 
   Widget _buildComposerIconButton({
     required IconData icon,
-    required VoidCallback onPressed,
+    required VoidCallback? onPressed,
   }) {
     const composerBlue = Color(0xFF1A9FE8);
     return SizedBox(
@@ -5566,7 +5700,13 @@ class _MessageDetailPageState extends State<MessageDetailPage>
         ),
         child: IconButton(
           padding: EdgeInsets.zero,
-          icon: Icon(icon, color: composerBlue, size: 25),
+          icon: Icon(
+            icon,
+            color: onPressed == null
+                ? Theme.of(context).disabledColor
+                : composerBlue,
+            size: 25,
+          ),
           onPressed: onPressed,
         ),
       ),
