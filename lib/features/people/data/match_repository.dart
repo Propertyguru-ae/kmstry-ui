@@ -1,4 +1,5 @@
 import 'friendship_changes.dart';
+import 'social_relationship.dart';
 import 'package:kmstry_frontend/features/content_moderation/data/pending_public_media.dart';
 import 'package:kmstry_frontend/core/network/api_client.dart';
 import 'package:kmstry_frontend/core/network/api_exception.dart';
@@ -75,6 +76,7 @@ class MatchRepository {
       final items = data
           .whereType<Map>()
           .map((e) => MatchItem.fromJson(Map<String, dynamic>.from(e)))
+          .where((e) => e.isDurableFriend)
           .toList();
       return MatchListResult(items: items, nextCursor: null, hasMore: false);
     }
@@ -88,6 +90,7 @@ class MatchRepository {
           ? rawItems
                 .whereType<Map>()
                 .map((e) => MatchItem.fromJson(Map<String, dynamic>.from(e)))
+                .where((e) => e.isDurableFriend)
                 .toList()
           : const <MatchItem>[];
       final rawCursor = payload['nextCursor'] ?? payload['next_cursor'];
@@ -310,10 +313,22 @@ class MatchRepository {
     if (raw is! Map || raw['match_id'] is! String || raw['match_id'] == '') {
       throw const FormatException('Invalid friendship response');
     }
-    return MatchItem.fromJson({...Map<String, dynamic>.from(raw), 'user_id': userId});
+    return MatchItem.fromJson({
+      ...Map<String, dynamic>.from(raw),
+      'user_id': userId,
+    });
   }
 
   Future<void> removeFriend(MatchItem match) async {
+    if (match.usesConnect ||
+        !match.isDurableFriend ||
+        ![
+          RelationshipEncoding.missing,
+          RelationshipEncoding.legacy,
+          RelationshipEncoding.v1,
+        ].contains(match.socialRelationship.encoding)) {
+      throw StateError('Use the current connection removal flow.');
+    }
     final sessions = PendingPublicMediaService.instance;
     final session = sessions.sessionGeneration;
     final token = await _token();

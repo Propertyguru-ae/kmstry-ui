@@ -1939,7 +1939,6 @@ class _VenueDetailPageState extends State<VenueDetailPage> {
     setState(() => _checkingOut = true);
     try {
       await _checkinRepo.checkout(checkinId);
-      ActiveCheckinService().clear();
       if (!mounted) return;
       setState(() {
         _activeCheckinId = null;

@@ -52,7 +52,10 @@ class _Notifications extends NotificationRepository {
   final String context;
   int calls = 0;
   @override
-  Future<List<NotificationModel>> getNotifications({int limit = 50}) async {
+  Future<List<NotificationModel>> getNotifications({
+    int limit = 50,
+    NotificationModel? before,
+  }) async {
     calls++;
     return [
       NotificationModel(
@@ -68,7 +71,9 @@ class _Notifications extends NotificationRepository {
   }
 
   @override
-  Future<void> markAllAsRead() async {}
+  Future<NoticeReceipt> markVisibleAsRead(
+    List<NotificationModel> items,
+  ) async => (updatedIds: items.map((n) => n.id).toSet(), unreadCount: 0);
 }
 
 class _Matches extends MatchRepository {

@@ -66,7 +66,7 @@ Future<bool> confirmAndUnblockUser(
     context,
     title: 'Unblock this user?',
     message:
-        'If you unblock this person, you may be able to see each other again in the app and continue messaging.',
+        'This removes your block on this person. Ended visit chats stay closed.',
     confirmLabel: 'Unblock',
     icon: Icons.lock_open_rounded,
   );
@@ -92,7 +92,7 @@ Future<bool> confirmAndUnblockUser(
     showBrandedNotice(
       context,
       title: 'User unblocked',
-      message: 'You may now see each other again and continue messaging.',
+      message: 'Your block on this person has been removed.',
       tone: BrandedNoticeTone.success,
       icon: Icons.lock_open_rounded,
       duration: const Duration(seconds: 4),

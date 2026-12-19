@@ -17,6 +17,12 @@ class ChatMemoryCache {
   int generation = 0;
   int relationshipRevision = 0;
   final _relationshipChanges = <String, int>{};
+  final _accessReads = <String, int>{};
+  bool hasAccessRead(String chatId) => _accessReads.containsKey(chatId);
+  int beginAccessRead(String chatId) =>
+      _accessReads.update(chatId, (v) => v + 1, ifAbsent: () => 1);
+  bool isLatestAccessRead(String chatId, int ticket) =>
+      _accessReads[chatId] == ticket;
 
   List<ChatListItem>? get chats => _chats == null ? null : List.of(_chats!);
   ChatDetail? detail(String id) => _details[id];
@@ -41,6 +47,7 @@ class ChatMemoryCache {
         return row;
       }
       return ChatListItem(
+        access: row.access,
         id: row.id,
         lastMessageAt: row.lastMessageAt,
         unreadCount: row.unreadCount,
@@ -65,6 +72,7 @@ class ChatMemoryCache {
   void clear() {
     generation++;
     _relationshipChanges.clear();
+    _accessReads.clear();
     _details.clear();
     _recentConfirmations.clear();
     _chats = null;
@@ -92,6 +100,8 @@ class ChatMemoryCache {
           return row;
         }
         return ChatListItem(
+          access: row.access,
+          socialRelationship: row.socialRelationship,
           id: row.id,
           lastMessageAt: local!.lastMessageAt,
           lastMessagePreview: local.lastMessagePreview,
@@ -203,6 +213,8 @@ class ChatMemoryCache {
                 _ => message.text ?? '',
               };
               return ChatListItem(
+                access: row.access,
+                socialRelationship: row.socialRelationship,
                 id: row.id,
                 lastMessageAt: message.createdAt,
                 lastMessagePreview: preview,

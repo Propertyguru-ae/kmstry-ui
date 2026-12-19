@@ -4,13 +4,15 @@ import 'package:kmstry_frontend/core/ui/destructive_confirmation_dialog.dart';
 
 Future<bool> confirmRemoveFriend(
   BuildContext context,
-  String name,
-) => showDestructiveConfirmationDialog(
+  String name, {
+  bool connectionLabels = false,
+}) => showDestructiveConfirmationDialog(
   context,
-  title: 'Remove friend?',
-  message:
-      'Remove $name from your friends? Your chat history will stay available, but you won’t be able to message each other until you both choose Interested again. They won’t be notified.',
-  confirmLabel: 'Remove friend',
+  title: connectionLabels ? 'Remove connection?' : 'Remove friend?',
+  message: connectionLabels
+      ? 'Remove your connection with $name? Your chat history stays available. Connect again to keep chatting. They won’t be notified.'
+      : 'Remove $name from your friends? Your chat history will stay available, but you won’t be able to message each other until you both choose Interested again. They won’t be notified.',
+  confirmLabel: connectionLabels ? 'Remove connection' : 'Remove friend',
   icon: Icons.person_remove_outlined,
 );
 

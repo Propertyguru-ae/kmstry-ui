@@ -11,6 +11,8 @@ import '../../../core/ui/destructive_confirmation_dialog.dart';
 import '../../../core/media/signed_media_resolver.dart';
 import '../../media/media_text_overlay.dart';
 import '../data/story_repository.dart';
+import '../data/story_visibility.dart';
+import '../../../core/storage/secure_storage.dart';
 import '../data/story_viewed_cache.dart';
 import '../../venue/data/venue_repository.dart';
 import '../../venue/presentation/venue_detail_page.dart';
@@ -39,6 +41,10 @@ class StoryViewerPage extends StatefulWidget {
   /// Set when viewing venue stories; statistics require STORY_VIEW_STATS access.
   final String? venueId;
   final bool showViewers;
+
+  /// Home personal stories depend on Connected; venue story access is separate.
+  final bool homeFeed;
+  final StoryRepository? repository;
   final VenueStoryRepository? venueStoryRepository;
   final VenueSession? venueSession;
 
@@ -65,6 +71,8 @@ class StoryViewerPage extends StatefulWidget {
     this.initialStoryIndex = 0,
     this.venueId,
     this.showViewers = false,
+    this.homeFeed = false,
+    this.repository,
     this.venueStoryRepository,
     this.venueSession,
     this.isManagedVenueContent = false,
@@ -83,7 +91,13 @@ class StoryViewerPage extends StatefulWidget {
 
 class _StoryViewerPageState extends State<StoryViewerPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  final _repo = StoryRepository();
+  late final _repo = widget.repository ?? StoryRepository();
+  final _viewerScope = (
+    SecureStorage.sessionRevision,
+    AuthRepository.contextRevision,
+  );
+  bool _checkingHomeAccess = false;
+  int _homeAccessRequest = 0;
   late final _venueStoryRepo =
       widget.venueStoryRepository ?? VenueStoryRepository();
   late final _venueSession = widget.venueSession ?? VenueSession.instance;
@@ -133,6 +147,7 @@ class _StoryViewerPageState extends State<StoryViewerPage>
     WidgetsBinding.instance.addObserver(this);
     _venueSession.addListener(_onVenueAccessChanged);
     _groups = List<StoryGroup>.from(widget.groups);
+    StoryVisibility.changes.addListener(_onStoryVisibilityChanged);
     _groupIndex = widget.initialGroupIndex;
     _storyIndex = widget.initialStoryIndex;
     if (widget.ownerUploadKind != null) {
@@ -158,6 +173,29 @@ class _StoryViewerPageState extends State<StoryViewerPage>
     if (_currentGroup.stories.any(_canShowViewers)) {
       _prefetchViewCounts();
     }
+  }
+
+  void _onStoryVisibilityChanged() {
+    final change = StoryVisibility.changes.value;
+    if (!mounted ||
+        _closingStory ||
+        change == null ||
+        (change.homeOnly && !widget.homeFeed) ||
+        !change.blocked) {
+      return;
+    }
+    final remaining = change.apply(_groups);
+    if (remaining.length == _groups.length) return;
+    final current = _currentGroup;
+    if (!remaining.contains(current)) {
+      // Stop rendering revoked media immediately, including cached images.
+      _closeStory();
+      return;
+    }
+    setState(() {
+      _groups = remaining;
+      _groupIndex = remaining.indexOf(current);
+    });
   }
 
   void _replaceOwnerStories(List<StoryItem> stories) {
@@ -440,6 +478,7 @@ class _StoryViewerPageState extends State<StoryViewerPage>
 
   @override
   void dispose() {
+    StoryVisibility.changes.removeListener(_onStoryVisibilityChanged);
     _acknowledgeViewedRejections(deferred: true);
     _ownerSequence?.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -794,7 +833,8 @@ class _StoryViewerPageState extends State<StoryViewerPage>
 
   void _resumePlaybackIfAllowed() {
     if (mounted && _ownerSequence != null) setState(() {});
-    if (_loadingStory ||
+    if (_checkingHomeAccess ||
+        _loadingStory ||
         _closingStory ||
         _appPaused ||
         _routePaused ||
@@ -812,9 +852,73 @@ class _StoryViewerPageState extends State<StoryViewerPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appPaused = state != AppLifecycleState.resumed;
     if (_appPaused) {
+      _homeAccessRequest++;
       _stopPlayback();
+    } else if (widget.homeFeed) {
+      unawaited(_revalidateHomeAccess());
     } else {
       _resumePlaybackIfAllowed();
+    }
+  }
+
+  Future<void> _revalidateHomeAccess() async {
+    final request = ++_homeAccessRequest;
+    setState(() => _checkingHomeAccess = true);
+    try {
+      final fresh = await _repo.getHomeStories();
+      if (!mounted || _closingStory || request != _homeAccessRequest) return;
+      if (_viewerScope !=
+          (SecureStorage.sessionRevision, AuthRepository.contextRevision)) {
+        _closeStory();
+        return;
+      }
+      final allowed = fresh
+          .where((g) => g.venueLabel == null)
+          .map((g) => g.user.id)
+          .toSet();
+      final storyIds = fresh
+          .where((g) => g.venueLabel == null)
+          .expand((g) => g.stories)
+          .map((s) => s.id)
+          .toSet();
+      final current = _currentGroup;
+      if (current.venueLabel == null &&
+          (!allowed.contains(current.user.id) ||
+              !storyIds.contains(_currentStory.id))) {
+        _closeStory();
+        return;
+      }
+      final currentId = _currentStory.id;
+      setState(() {
+        _groups = _groups
+            .where((g) => g.venueLabel != null || allowed.contains(g.user.id))
+            .map(
+              (g) => g.venueLabel != null
+                  ? g
+                  : StoryGroup(
+                      user: g.user,
+                      stories: g.stories
+                          .where((s) => storyIds.contains(s.id))
+                          .toList(),
+                      featuredPhotoUrl: g.featuredPhotoUrl,
+                      isCurrentUserOwner: g.isCurrentUserOwner,
+                    ),
+            )
+            .where((g) => g.stories.isNotEmpty)
+            .toList();
+        _groupIndex = _groups.indexWhere(
+          (g) =>
+              g.user.id == current.user.id &&
+              g.venueLabel == current.venueLabel,
+        );
+        _storyIndex = _currentGroup.stories.indexWhere(
+          (s) => s.id == currentId,
+        );
+        _checkingHomeAccess = false;
+      });
+      _resumePlaybackIfAllowed();
+    } catch (_) {
+      if (mounted && request == _homeAccessRequest) _closeStory();
     }
   }
 
@@ -848,10 +952,16 @@ class _StoryViewerPageState extends State<StoryViewerPage>
     _progressController?.stop();
     _videoController?.pause();
     widget.onClose?.call(_storyIndex, allFinished);
-    Navigator.pop(
-      context,
-      StoryViewerResult(lastStoryIndex: _storyIndex, allFinished: allFinished),
+    final result = StoryViewerResult(
+      lastStoryIndex: _storyIndex,
+      allFinished: allFinished,
     );
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      Navigator.of(context).removeRoute(route, result);
+    } else {
+      Navigator.pop(context, result);
+    }
   }
 
   void _handleStoryVerticalDragStart(DragStartDetails _) {
@@ -879,7 +989,14 @@ class _StoryViewerPageState extends State<StoryViewerPage>
 
   @override
   Widget build(BuildContext context) {
-    if (_currentGroup.stories.isEmpty ||
+    if (_checkingHomeAccess && !_closingStory) {
+      return const Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_closingStory ||
+        _currentGroup.stories.isEmpty ||
         _ownerSequence?.sessionValid == false) {
       return const Scaffold(backgroundColor: Colors.black);
     }

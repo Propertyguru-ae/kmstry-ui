@@ -1,0 +1,1046 @@
+{
+  "note": "B01 specification examples only. No endpoint, migration or Flutter behavior is implemented by this file. IDs are fictional. Each case is a snapshot, not an assertion about live data.",
+  "cases": [
+    {
+      "id": "01-no-shared-visit",
+      "description": "Username profile: show Connect, no Interested sheet.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 1,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "no_shared_visit",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "02-eligible-shared-visit",
+      "description": "Both approved check-ins active at the same venue: show Connect and Interested / Pass.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 2,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "none",
+          "request_id": null,
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "03-connect-outgoing",
+      "description": "Connect sent outside a shared visit: show Requested, no Message.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 3,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "no_shared_visit",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "04-connect-incoming",
+      "description": "Recipient perspective: Accept / Decline, no Message.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 3,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "incoming_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "no_shared_visit",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "05-interest-outgoing",
+      "description": "Interested sent for the two visits; Connect remains available.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 4,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "outgoing_pending",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "06-interest-incoming",
+      "description": "Interested notification opens this profile with the incoming sheet.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 4,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "incoming_pending",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "07-both-outgoing",
+      "description": "Viewer sent both requests. Cancelling either must not cancel the other.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 5,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "outgoing_pending",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "08-both-incoming",
+      "description": "Two separate notices refer to two separate actionable requests.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 5,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "incoming_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "incoming_pending",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "09-temporary-no-connect",
+      "description": "Mutual Interested enables temporary Message, no Home-story eligibility.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 6,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "active",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "temporary",
+          "can_send": true,
+          "expires_at": "2026-11-23T11:00:00.000Z"
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "10-temporary-connect-outgoing",
+      "description": "Same response as the contract example: pending Connect coexists with active temporary chat.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 12,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "active",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "temporary",
+          "can_send": true,
+          "expires_at": "2026-11-23T11:00:00.000Z"
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "11-temporary-connect-incoming",
+      "description": "Recipient can accept/decline Connect while temporary chat remains active.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 12,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "incoming_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "active",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "temporary",
+          "can_send": true,
+          "expires_at": "2026-11-23T11:00:00.000Z"
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "12-connect-declined-temporary-survives",
+      "description": "After Connect decline/cancellation, only that request closes.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 13,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "active",
+          "request_id": "interest-1",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "temporary",
+          "can_send": true,
+          "expires_at": "2026-11-23T11:00:00.000Z"
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "13-viewer-checkout-connect-pending",
+      "description": "Viewer checks out; Connect stays pending, temporary sending ends, retained history remains.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 13,
+        "evaluated_at": "2026-11-23T10:30:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "expired",
+          "request_id": null,
+          "reason": "visit_ended",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "14-target-checkout-connect-incoming",
+      "description": "Other person checks out; incoming Connect remains independently actionable.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 13,
+        "evaluated_at": "2026-11-23T10:30:00.000Z",
+        "connection": {
+          "state": "incoming_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "expired",
+          "request_id": null,
+          "reason": "visit_ended",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "15-exact-expiry",
+      "description": "At valid_until, temporary messaging is already denied even before the cleanup job runs.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 12,
+        "evaluated_at": "2026-11-23T11:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "expired",
+          "request_id": null,
+          "reason": "visit_ended",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "16-promoted-to-durable",
+      "description": "Accept Connect during temporary chat: same chat-1, durable access, no Interested sheet.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 14,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "connected",
+          "source": "connect",
+          "request_id": null,
+          "friendship_id": "friendship-1"
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "already_connected",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "connection",
+          "can_send": true,
+          "expires_at": null
+        },
+        "home_stories_eligible": true
+      }
+    },
+    {
+      "id": "17-durable-after-checkout",
+      "description": "Checkout does not end durable access or relationship-based story eligibility.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 15,
+        "evaluated_at": "2026-11-23T11:30:00.000Z",
+        "connection": {
+          "state": "connected",
+          "source": "connect",
+          "request_id": null,
+          "friendship_id": "friendship-1"
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "already_connected",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "connection",
+          "can_send": true,
+          "expires_at": null
+        },
+        "home_stories_eligible": true
+      }
+    },
+    {
+      "id": "18-connect-after-expiry",
+      "description": "Accept still-valid Connect after temporary expiry; reuse chat-1.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 14,
+        "evaluated_at": "2026-11-23T11:30:00.000Z",
+        "connection": {
+          "state": "connected",
+          "source": "connect",
+          "request_id": null,
+          "friendship_id": "friendship-1"
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "already_connected",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "connection",
+          "can_send": true,
+          "expires_at": null
+        },
+        "home_stories_eligible": true
+      }
+    },
+    {
+      "id": "19-pass",
+      "description": "Pass applies to the current interest decision; Connect is independent.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 7,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "passed",
+          "request_id": null,
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "20-newer-interest-after-pass",
+      "description": "A genuinely newer eligible request is actionable; an old notification cannot cause this.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 8,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "incoming_pending",
+          "request_id": "interest-2",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "21-undo-before-accept",
+      "description": "Successful Undo closes outgoing interest and leaves Connect pending.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 8,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "none",
+          "request_id": null,
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a",
+            "target_checkin_id": "visit-b",
+            "valid_until": "2026-11-23T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "22-connection-removed",
+      "description": "Remove connection: retained history is read-only; old temporary grants do not revive.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 16,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "no_shared_visit",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "23-fresh-visit",
+      "description": "Later visit starts with no interest decision, even if a previous chat is retained.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 17,
+        "evaluated_at": "2026-11-24T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "none",
+          "request_id": null,
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a-2",
+            "target_checkin_id": "visit-b-2",
+            "valid_until": "2026-11-24T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "24-fresh-mutual-interest",
+      "description": "Fresh mutual consent grants temporary access for the new visit pair, with the existing chat ID.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 18,
+        "evaluated_at": "2026-11-24T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "active",
+          "request_id": "interest-3",
+          "reason": null,
+          "visit": {
+            "venue_id": "venue-a",
+            "viewer_checkin_id": "visit-a-2",
+            "target_checkin_id": "visit-b-2",
+            "valid_until": "2026-11-24T11:00:00.000Z"
+          }
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "temporary",
+          "can_send": true,
+          "expires_at": "2026-11-24T11:00:00.000Z"
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "25-legacy-no-relationship",
+      "description": "Mixed/legacy mode: no new temporary semantics; old client behavior is preserved.",
+      "response": {
+        "schema_version": 1,
+        "mode": "legacy",
+        "target_user_id": "person-b",
+        "pair_version": 1,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "none",
+          "source": null,
+          "request_id": null,
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "legacy_mode",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "26-legacy-incoming",
+      "description": "Normalize a still-valid legacy incoming request for a new client; act through the legacy adapter.",
+      "response": {
+        "schema_version": 1,
+        "mode": "legacy",
+        "target_user_id": "person-b",
+        "pair_version": 2,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "incoming_pending",
+          "source": "legacy_interest",
+          "request_id": "legacy-action-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "legacy_mode",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "27-legacy-outgoing",
+      "description": "Preserve legacy outgoing request identity and its original expiry rules.",
+      "response": {
+        "schema_version": 1,
+        "mode": "legacy",
+        "target_user_id": "person-b",
+        "pair_version": 2,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "legacy_interest",
+          "request_id": "legacy-action-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "legacy_mode",
+          "visit": null
+        },
+        "chat": {
+          "id": null,
+          "access": "none",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    },
+    {
+      "id": "28-existing-friendship",
+      "description": "Existing legacy friendship is durable, preserving Match and Chat IDs; no retroactive visit requirement.",
+      "response": {
+        "schema_version": 1,
+        "mode": "legacy",
+        "target_user_id": "person-b",
+        "pair_version": 3,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "connected",
+          "source": "legacy_interest",
+          "request_id": null,
+          "friendship_id": "existing-match-1"
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "legacy_mode",
+          "visit": null
+        },
+        "chat": {
+          "id": "existing-chat-1",
+          "access": "connection",
+          "can_send": true,
+          "expires_at": null
+        },
+        "home_stories_eligible": true
+      }
+    },
+    {
+      "id": "29-existing-friendship-enabled",
+      "description": "After rollout, the same legacy friendship remains durable with unchanged identities.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 4,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "connected",
+          "source": "legacy_interest",
+          "request_id": null,
+          "friendship_id": "existing-match-1"
+        },
+        "interest": {
+          "state": "unavailable",
+          "request_id": null,
+          "reason": "already_connected",
+          "visit": null
+        },
+        "chat": {
+          "id": "existing-chat-1",
+          "access": "connection",
+          "can_send": true,
+          "expires_at": null
+        },
+        "home_stories_eligible": true
+      }
+    },
+    {
+      "id": "30-room-eligibility-lost",
+      "description": "Room eligibility withdrawn: temporary access ends without exposing an internal moderation reason.",
+      "response": {
+        "schema_version": 1,
+        "mode": "connect",
+        "target_user_id": "person-b",
+        "pair_version": 13,
+        "evaluated_at": "2026-11-23T10:00:00.000Z",
+        "connection": {
+          "state": "outgoing_pending",
+          "source": "connect",
+          "request_id": "connect-1",
+          "friendship_id": null
+        },
+        "interest": {
+          "state": "expired",
+          "request_id": null,
+          "reason": "eligibility_ended",
+          "visit": null
+        },
+        "chat": {
+          "id": "chat-1",
+          "access": "read_only",
+          "can_send": false,
+          "expires_at": null
+        },
+        "home_stories_eligible": false
+      }
+    }
+  ],
+  "error_cases": [
+    {
+      "id": "31-stale-pair",
+      "description": "Authorized target only: a stale mutation returns latest state for re-render, without applying a different action.",
+      "status": 409,
+      "body": {
+        "errorCode": "RELATIONSHIP_CHANGED",
+        "message": "This relationship has changed. Please try again.",
+        "social_relationship": {
+          "schema_version": 1,
+          "mode": "connect",
+          "target_user_id": "person-b",
+          "pair_version": 14,
+          "evaluated_at": "2026-11-23T10:00:00.000Z",
+          "connection": {
+            "state": "connected",
+            "source": "connect",
+            "request_id": null,
+            "friendship_id": "friendship-1"
+          },
+          "interest": {
+            "state": "unavailable",
+            "request_id": null,
+            "reason": "already_connected",
+            "visit": null
+          },
+          "chat": {
+            "id": "chat-1",
+            "access": "connection",
+            "can_send": true,
+            "expires_at": null
+          },
+          "home_stories_eligible": true
+        }
+      }
+    },
+    {
+      "id": "32-closed-request",
+      "description": "An old notification cannot accept a cancelled, declined or already consumed request.",
+      "status": 409,
+      "body": {
+        "errorCode": "REQUEST_UNAVAILABLE",
+        "message": "This request is no longer available."
+      }
+    },
+    {
+      "id": "33-visit-ended",
+      "description": "Both HTTP and any socket mutation path deny expired temporary permission.",
+      "status": 409,
+      "body": {
+        "errorCode": "VISIT_ENDED",
+        "message": "This visit chat has ended."
+      }
+    },
+    {
+      "id": "34-profile-unavailable",
+      "description": "Blocked profile: keep the existing safe response and do not disclose relationship/visit details.",
+      "status": 403,
+      "body": {
+        "message": "Profile unavailable"
+      }
+    },
+    {
+      "id": "35-profile-missing",
+      "description": "Missing or banned profile: keep the existing safe response, without revealing a ban reason.",
+      "status": 404,
+      "body": {
+        "message": "Profile not found"
+      }
+    }
+  ]
+}

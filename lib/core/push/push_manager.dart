@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:kmstry_frontend/core/notifications/notifications_service.dart';
+import '../notifications/relationship_notification_copy.dart';
 import 'package:kmstry_frontend/core/permissions/notification_permission_service.dart';
 import '../network/api_client.dart';
 import '../storage/secure_storage.dart';
@@ -359,7 +360,10 @@ class PushManager with WidgetsBindingObserver {
     final notification = message.notification;
     final title =
         notification?.title ?? (message.data['title'] as String? ?? '');
-    final body = notification?.body ?? (message.data['body'] as String? ?? '');
+    final body = relationshipNotificationBody(
+      message.data['type'],
+      notification?.body ?? (message.data['body'] as String? ?? ''),
+    );
 
     // Nothing to show.
     if (title.isEmpty && body.isEmpty) return;

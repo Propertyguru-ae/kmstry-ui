@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import '../storage/secure_storage.dart';
 import 'push_audience.dart';
 import '../../features/notifications/data/notification_repository.dart';
+import '../../features/notifications/data/social_notification.dart';
+import '../../features/notifications/presentation/social_notice_page.dart';
 
 import '../../features/auth/data/auth_repository.dart';
 import '../../features/messageDetail/presentation/message_detail.dart';
@@ -32,6 +34,8 @@ class PushDeepLinkHandler {
     SecureStorage.sessionEnded.listen((_) {
       _sessionGeneration++;
       _pendingColdStart = null;
+      _appShellReady = false;
+      _socialNoticeFlights.clear();
     });
   }
   static final PushDeepLinkHandler instance = PushDeepLinkHandler._();
@@ -51,7 +55,9 @@ class PushDeepLinkHandler {
   /// Bunun yerine data'yı saklarız; AppShell mount olduktan sonra
   /// [consumePendingColdStart] ile güvenle route ederiz.
   Map<String, dynamic>? _pendingColdStart;
+  bool _appShellReady = false;
   int _sessionGeneration = 0;
+  final _socialNoticeFlights = <({Object scope, String id, String version})>{};
 
   /// [main] içinde çağırılır. NavigatorKey ile ekran kontrolünü paylaşır.
   void init(GlobalKey<NavigatorState> navigatorKey) {
@@ -68,7 +74,7 @@ class PushDeepLinkHandler {
     final session = _sessionGeneration;
     FirebaseMessaging.instance.getInitialMessage().then((message) {
       if (message != null && session == _sessionGeneration) {
-        _pendingColdStart = message.data;
+        _queueColdStart(message.data);
       }
     });
   }
@@ -76,6 +82,7 @@ class PushDeepLinkHandler {
   /// AppShell mount olduktan sonra çağrılır. Cold-start'ta bekleyen bir bildirim
   /// varsa artık güvenle route eder (AuthGate zinciri tamamlandığı için silinmez).
   void consumePendingColdStart() {
+    _appShellReady = true;
     final data = _pendingColdStart;
     final navigatorKey = _navigatorKey;
     if (data == null || navigatorKey == null) return;
@@ -86,6 +93,23 @@ class PushDeepLinkHandler {
       if (session != _sessionGeneration) return;
       _route(navigatorKey, data);
     });
+    // getInitialMessage can finish after the shell's first frame has settled.
+    // Post-frame callbacks alone do not request another frame.
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _queueColdStart(Map<String, dynamic> data) {
+    _pendingColdStart = Map<String, dynamic>.from(data);
+    if (_appShellReady) consumePendingColdStart();
+  }
+
+  @visibleForTesting
+  void queueColdStartForTest(
+    GlobalKey<NavigatorState> key,
+    Map<String, dynamic> data,
+  ) {
+    _navigatorKey = key;
+    _queueColdStart(data);
   }
 
   /// Public entry-point used by flutter_local_notifications tap callback.
@@ -98,12 +122,49 @@ class PushDeepLinkHandler {
     GlobalKey<NavigatorState> navigatorKey,
     Map<String, dynamic> data,
   ) async {
+    final scope = _notifications.scope;
     if (!await PushAudience.isCurrent(data)) return;
+    if (scope != _notifications.scope) return;
     final type = data['type'] as String?;
     if (type == null) return;
 
     final nav = navigatorKey.currentState;
-    if (nav == null) return;
+    if (nav == null || !nav.mounted) return;
+
+    if (socialNotificationKinds.contains(type)) {
+      final id = _readString(data, const ['notification_id', 'notificationId']);
+      final reference = SocialNoticeRef.parse(id, type, data);
+      if (reference == null) {
+        ScaffoldMessenger.maybeOf(nav.context)?.showSnackBar(
+          const SnackBar(
+            content: Text('This notification is no longer available.'),
+          ),
+        );
+        return;
+      }
+      final flight = (
+        scope: scope,
+        id: reference.id,
+        version: reference.version,
+      );
+      if (!_socialNoticeFlights.add(flight)) return;
+      // Do not await the route lifetime in a native tap callback. Keep the
+      // guard until it closes so duplicate taps cannot stack the same flow.
+      nav
+          .push(
+            MaterialPageRoute<void>(
+              builder: (_) => SocialNoticePage(
+                notice: reference,
+                repository: _notifications,
+                expectedScope: scope,
+              ),
+            ),
+          )
+          .whenComplete(() {
+            _socialNoticeFlights.remove(flight);
+          });
+      return;
+    }
 
     switch (type) {
       case 'new_message':

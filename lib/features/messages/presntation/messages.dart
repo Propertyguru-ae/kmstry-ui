@@ -262,6 +262,8 @@ class DmListPageState extends State<DmListPage> with WidgetsBindingObserver {
             ? current.unreadCount + 1
             : current.unreadCount);
     final updated = ChatListItem(
+      access: current.access,
+      socialRelationship: current.socialRelationship,
       id: current.id,
       lastMessageAt:
           lastMessageAt == null ||
@@ -387,7 +389,7 @@ class DmListPageState extends State<DmListPage> with WidgetsBindingObserver {
       if (!mounted) return;
       _prefetchedChatIds.add(chat.id);
       try {
-        await _repo.getChat(chat.id, markRead: false, take: 30);
+        await _repo.prefetchChat(chat.id);
       } catch (_) {
         _prefetchedChatIds.remove(chat.id);
       }
