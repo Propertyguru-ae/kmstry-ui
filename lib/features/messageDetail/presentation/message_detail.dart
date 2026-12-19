@@ -436,6 +436,7 @@ class _MessageDetailPageState extends State<MessageDetailPage>
               ? widget.otherPhotoUrl
               : null,
           chatIdHint: _chatId,
+          verifyVisitOnOpen: _newChatAccess,
           isMatchedHint:
               _chat?.isActive == true &&
               (!_newChatAccess ||

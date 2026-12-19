@@ -21,6 +21,7 @@ class VisitInterestPanel extends StatefulWidget {
 
 class _VisitInterestPanelState extends State<VisitInterestPanel> {
   late bool _expanded = widget.initiallyExpanded;
+  String? _presentedRequest;
   bool _sawVisit = false;
   bool _dismissedEnd = false;
   bool _limitDialogOpen = false;
@@ -56,6 +57,13 @@ class _VisitInterestPanelState extends State<VisitInterestPanel> {
       final panel = c.interestPanel;
       if (!c.ready || c.noticeUnavailable || panel == InterestPanel.hidden) {
         return const SizedBox.shrink();
+      }
+      // Open once per confirmed request, including arrivals after navigation.
+      // A refresh of the same request must respect a manual collapse.
+      final incoming = c.incomingInterestId;
+      if (incoming != null && incoming != _presentedRequest) {
+        _presentedRequest = incoming;
+        _expanded = true;
       }
       final ended = panel == InterestPanel.expired;
       if (!ended) {

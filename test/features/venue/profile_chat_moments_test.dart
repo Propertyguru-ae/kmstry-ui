@@ -7,6 +7,7 @@ import 'package:kmstry_frontend/features/checkin/data/checkin_repository.dart';
 import 'package:kmstry_frontend/core/network/api_exception.dart';
 import 'package:kmstry_frontend/features/notifications/data/notification_realtime_service.dart';
 import 'package:kmstry_frontend/features/people/data/friendship_changes.dart';
+import 'package:kmstry_frontend/features/people/data/social_relationship.dart';
 import 'package:kmstry_frontend/features/venue/data/active_checkin_model.dart';
 import 'package:kmstry_frontend/features/venue/data/venue_checkin_reporsitory.dart';
 import 'package:kmstry_frontend/features/venue/presentation/profile_preview_page.dart';
@@ -27,6 +28,8 @@ class _Visits extends VenueCheckinRepository {
 }
 
 class _Profiles extends CheckinRepository {
+  SocialRelationshipRead publicState = connectRead('09-');
+  SocialRelationshipRead visitState = connectRead('09-');
   DateTime expiry = DateTime.now().add(const Duration(hours: 1));
   String target = 'person-b';
   String venue = 'cafe';
@@ -47,7 +50,7 @@ class _Profiles extends CheckinRepository {
         isPremium: false,
         friendCount: 0,
         followedVenueCount: 0,
-        socialRelationship: connectRead('09-'),
+        socialRelationship: publicState,
         activeCheckin: hasVisit
             ? PublicUserActiveCheckin(
                 id: 'target-visit',
@@ -82,7 +85,7 @@ class _Profiles extends CheckinRepository {
           ]
         : [],
     isMatched: false,
-    socialRelationship: connectRead('09-'),
+    socialRelationship: visitState,
   );
   @override
   Future<CheckinProfile> getCheckinProfile(String id) async {
@@ -102,6 +105,8 @@ void main() {
     _Profiles profiles,
     _Visits visits, {
     String? checkinId,
+    bool search = false,
+    FakeInterestRepository? relationships,
   }) async {
     tester.view.physicalSize = const Size(800, 1200);
     tester.view.devicePixelRatio = 1;
@@ -112,12 +117,14 @@ void main() {
         home: ProfilePreviewPage(
           userId: 'person-b',
           checkinId: checkinId,
-          hideVenueInfo: true,
-          chatIdHint: 'existing-chat',
+          verifyVisitOnOpen: true,
+          hideVenueInfo: !search,
+          chatIdHint: search ? null : 'existing-chat',
           checkinRepository: profiles,
           venueCheckinRepository: visits,
-          connectRepository: FakeInterestRepository()
-            ..current = connectRead('09-'),
+          connectRepository:
+              relationships ??
+              (FakeInterestRepository()..current = connectRead('09-')),
           realtimeService: NotificationRealtimeService.forTest(
             events: const Stream.empty(),
             connectionState: const Stream.empty(),
@@ -127,6 +134,121 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  for (final search in [false, true]) {
+    testWidgets(
+      '${search ? "search" : "chat"} resolves an apparently empty visit before sending',
+      (tester) async {
+        final profiles = _Profiles()
+          ..publicState = connectRead('02-', version: 1)
+          ..visitState = connectRead('02-', version: 1);
+        final repo = FakeInterestRepository()
+          ..reading = Completer<SocialRelationshipRead>();
+        await pump(
+          tester,
+          profiles,
+          _Visits(),
+          search: search,
+          checkinId: search ? 'target-visit' : null,
+          relationships: repo,
+        );
+        expect(repo.reads, 1);
+        await tester.tap(find.text('Interested'));
+        expect(repo.interests, isEmpty);
+        repo.reading!.complete(connectRead('06-', version: 2));
+        await tester.pumpAndSettle();
+        expect(find.text('Interested in you'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      '${search ? "search" : "chat"} rechecks missing relationship data without trusting hints',
+      (tester) async {
+        final profiles = _Profiles()
+          ..publicState = const SocialRelationshipRead.missing()
+          ..visitState = const SocialRelationshipRead.missing();
+        final repo = FakeInterestRepository()..current = connectRead('06-');
+        await pump(
+          tester,
+          profiles,
+          _Visits(),
+          search: search,
+          checkinId: search ? 'target-visit' : null,
+          relationships: repo,
+        );
+        expect(repo.reads, 1);
+        expect(find.text('Interested in you'), findsOneWidget);
+        expect(find.text('Interested').hitTestable(), findsOneWidget);
+        expect(find.text('Pass').hitTestable(), findsOneWidget);
+        expect(repo.interests, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      '${search ? "search" : "chat"} shows the incoming request from the current visit',
+      (tester) async {
+        final profiles = _Profiles()
+          ..publicState = connectRead('02-', version: 1)
+          ..visitState = connectRead('06-', version: 2);
+        await pump(
+          tester,
+          profiles,
+          _Visits(),
+          search: search,
+          checkinId: search ? 'target-visit' : null,
+        );
+        expect(find.text('Interested in you'), findsOneWidget);
+        expect(find.text('Pass').hitTestable(), findsOneWidget);
+        expect(find.text('Interested').hitTestable(), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('visit-interest-explanation')),
+          findsOneWidget,
+        );
+        expect(find.text('Connect'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  testWidgets('a newer checkout overrides an older incoming request', (
+    tester,
+  ) async {
+    final profiles = _Profiles()
+      ..publicState = connectRead('06-', version: 5)
+      ..visitState = connectRead('15-', version: 6);
+    await pump(tester, profiles, _Visits());
+    expect(find.text('Interested in you'), findsNothing);
+    expect(find.text('Interested'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a delayed visit cannot restore an interest after checkout', (
+    tester,
+  ) async {
+    final profiles = _Profiles()
+      ..publicState = connectRead('15-', version: 6)
+      ..visitState = connectRead('06-', version: 5);
+    await pump(tester, profiles, _Visits());
+    expect(find.text('Interested in you'), findsNothing);
+    expect(find.text('Interested'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('unavailable visit cannot expose the public profile request', (
+    tester,
+  ) async {
+    final profiles = _Profiles()
+      ..publicState = connectRead('06-')
+      ..visitState = const SocialRelationshipRead.unavailable();
+    final repo = FakeInterestRepository()..current = connectRead('06-');
+    await pump(tester, profiles, _Visits(), relationships: repo);
+    expect(repo.reads, 0);
+    expect(find.text('Interested in you'), findsNothing);
+    expect(find.text('Interested'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('chat profile loads the current same-venue Moments', (
     tester,

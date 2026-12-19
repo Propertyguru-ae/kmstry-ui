@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:kmstry_frontend/core/storage/secure_storage.dart';
 import 'package:kmstry_frontend/features/notifications/data/notification_repository.dart';
 import 'package:kmstry_frontend/features/people/data/match_repository.dart';
+import 'package:kmstry_frontend/features/people/data/social_relationship.dart';
 import 'package:kmstry_frontend/features/people/data/username_search_item_model.dart';
 import 'package:kmstry_frontend/features/venue/presentation/profile_preview_page.dart';
 
@@ -239,6 +240,9 @@ class _FindFriendsPageState extends State<FindFriendsPage> {
           hintVenueType: active?.venueType,
           hintVenuePhoto: active?.venuePhoto,
           userId: item.id,
+          verifyVisitOnOpen:
+              item.socialRelationship.encoding == RelationshipEncoding.v1 &&
+              item.socialRelationship.value?.legacyMode == false,
           userName: item.fullName ?? '@${item.username}',
           userUsername: item.username,
           userPhoto: item.photo,

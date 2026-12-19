@@ -117,6 +117,10 @@ class ProfilePreviewPage extends StatefulWidget {
   final MatchRepository? matchRepository;
   final ConnectRepository? connectRepository;
   final SocialRelationshipRead? initialSocialRelationship;
+
+  /// Chat/search already identified a versioned relationship. Never infer
+  /// visit access from a chat ID or a cached search result.
+  final bool verifyVisitOnOpen;
   final SocialNoticeRef? socialNotice;
   final NotificationRealtimeService? realtimeService;
 
@@ -143,6 +147,7 @@ class ProfilePreviewPage extends StatefulWidget {
     this.matchRepository,
     this.connectRepository,
     this.initialSocialRelationship,
+    this.verifyVisitOnOpen = false,
     this.socialNotice,
     this.realtimeService,
   }) : assert(
@@ -630,9 +635,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       final shouldCheckActive =
           (widget.checkinId != null && widget.checkinId!.isNotEmpty) ||
           (widget.venueId != null && widget.venueId!.isNotEmpty);
+      // A failed Moments eligibility lookup must not abort the relationship
+      // read. No live media is shown without a confirmed shared visit.
       final active = shouldCheckActive
-          ? await _venueRepo.getActiveCheckin()
+          ? await _venueRepo.getActiveCheckin().catchError((Object _) => null)
           : null;
+      if (!isCurrent()) return;
       if (resolvedVenueId == null || resolvedVenueId.isEmpty) {
         resolvedVenueId = active?.venueId;
       }
@@ -641,8 +649,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       if (checkinId != null && checkinId.isNotEmpty) {
         try {
           final profile = await _repo.getCheckinProfile(checkinId);
-          if (widget.interestNotice != null &&
-              widget.userId != profile.user.id) {
+          if (widget.userId != null && widget.userId != profile.user.id) {
             throw StateError('Check-in no longer identifies this requester');
           }
           // Prefer API check-in venue (DB UUID). Caller may pass Google [Venue.id] as venueId — do not use that for gating.
@@ -681,7 +688,11 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
                 _cachedActionStateFor(profile.user.id) ??
                 widget.actionStateHint;
             _profile = profile;
-            _observeConnect(profile.socialRelationship, profile.user.id);
+            _observeConnect(
+              profile.socialRelationship,
+              profile.user.id,
+              blocked: blockedIds.contains(profile.user.id),
+            );
             _publicProfile = null;
             _resolvedVenueId = resolvedVenueId;
             _actionState = _mergeServerAndLocalActionState(
@@ -714,7 +725,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       var profileUnavailable = false;
       if (targetUserId != null && targetUserId.isNotEmpty) {
         try {
-          publicProfile = await _repo.getPublicUserProfile(targetUserId);
+          final result = await _repo.getPublicUserProfile(targetUserId);
+          if (result.id != targetUserId) {
+            profileUnavailable = true;
+            throw StateError('Profile no longer identifies this user');
+          }
+          publicProfile = result;
           resolvedVenueId =
               publicProfile.activeCheckin?.venueId ?? resolvedVenueId;
         } catch (e) {
@@ -778,7 +794,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
             : sharedVisitProfile;
         _publicProfile = publicProfile;
         if (publicProfile != null) {
-          _observeConnect(publicProfile.socialRelationship, publicProfile.id);
+          final blocked = blockedByOther || blockedIds.contains(targetUserId);
+          _observeConnect(
+            _latestRelationship(publicProfile, _profile?.socialRelationship),
+            publicProfile.id,
+            blocked: blocked,
+          );
         } else if (_connect != null) {
           _connect!.observe(
             blockedByOther || profileUnavailable
@@ -815,22 +836,58 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     }
   }
 
-  void _observeConnect(SocialRelationshipRead read, String target) {
-    final newContract =
-        read.encoding == RelationshipEncoding.v1 ||
-        read.encoding == RelationshipEncoding.invalid ||
-        read.encoding == RelationshipEncoding.unsupported ||
-        read.encoding == RelationshipEncoding.unavailable;
-    if (_connect == null && !newContract) return;
+  // A request or checkout may have committed between the public profile
+  // and the subsequent same-venue read. Never replace a denial with a hint.
+  SocialRelationshipRead _latestRelationship(
+    PublicUserProfile profile,
+    SocialRelationshipRead? visit,
+  ) {
+    final first = profile.socialRelationship;
+    if (visit == null) return first;
+    if (visit.encoding == RelationshipEncoding.unavailable) return visit;
+    if (visit.encoding != RelationshipEncoding.v1 ||
+        visit.value?.targetUserId != profile.id) {
+      return first;
+    }
+    return switch (first.encoding) {
+      RelationshipEncoding.missing || RelationshipEncoding.legacy => visit,
+      RelationshipEncoding.v1 when visit.value!.isNewerThan(first.value!) =>
+        visit,
+      _ => first,
+    };
+  }
+
+  void _observeConnect(
+    SocialRelationshipRead read,
+    String target, {
+    bool blocked = false,
+  }) {
+    if (blocked) read = const SocialRelationshipRead.unavailable();
+    final missing =
+        read.encoding == RelationshipEncoding.missing ||
+        read.encoding == RelationshipEncoding.legacy;
+    final verifyVisit =
+        widget.verifyVisitOnOpen &&
+        target == widget.userId &&
+        (missing ||
+            read.value?.interest == InterestState.none ||
+            read.value?.interestReason == 'no_shared_visit');
+    if (_connect == null && missing && !verifyVisit) return;
     if (_connect == null) {
       _connect = ConnectProfileController(
         target: target,
         repository: _connectRepo,
-        initial: read,
+        initial: missing ? const SocialRelationshipRead.missing() : read,
         notice: widget.socialNotice,
         legacyNotice: widget.interestNotice,
       );
-      unawaited(_connect!.initialize());
+      if (verifyVisit) {
+        unawaited(_connect!.invalidate());
+      } else {
+        unawaited(_connect!.initialize());
+      }
+    } else if (missing && verifyVisit) {
+      unawaited(_connect!.invalidate());
     } else {
       _connect!.observe(read);
     }
@@ -1963,11 +2020,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
               ),
             ),
             if (_connect != null && !_isBlocked && !_blockedByOther)
-              VisitInterestPanel(
-                controller: _connect!,
-                initiallyExpanded:
-                    widget.socialNotice?.kind == 'interest_requested',
-              ),
+              VisitInterestPanel(controller: _connect!),
           ],
         ),
       ),

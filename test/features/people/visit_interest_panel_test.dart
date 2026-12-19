@@ -147,6 +147,11 @@ void main() {
             final panel = find.byKey(const ValueKey('visit-interest-panel'));
             expect(panel, findsOneWidget);
             expect(tester.getSize(panel).height, lessThanOrEqualTo(640 * .48));
+            if (fixture == '06-') {
+              expect(find.byIcon(Icons.keyboard_arrow_down), findsOneWidget);
+              await tester.tap(find.byIcon(Icons.keyboard_arrow_down));
+              await tester.pumpAndSettle();
+            }
             await tester.tap(find.byIcon(Icons.keyboard_arrow_up));
             await tester.pumpAndSettle();
             expect(
@@ -266,6 +271,34 @@ void main() {
       expect(repo.reads, 0);
     },
   );
+  testWidgets('new interest opens once and refreshing respects a collapse', (
+    tester,
+  ) async {
+    final c = await pump(tester, FakeInterestRepository(), '02-');
+    final explanation = find.byKey(
+      const ValueKey('visit-interest-explanation'),
+    );
+    expect(explanation, findsNothing);
+    c.observe(connectRead('06-', version: 2));
+    await tester.pumpAndSettle();
+    expect(explanation, findsOneWidget);
+    await tester.tap(find.text('Interested in you'));
+    await tester.pumpAndSettle();
+    c.observe(connectRead('06-', version: 3));
+    await tester.pumpAndSettle();
+    expect(explanation, findsNothing);
+    final another = connectPayload('06-', version: 4);
+    another['interest']['request_id'] = 'new-interest';
+    c.observe(
+      SocialRelationshipRead.fromPayload(
+        another,
+        surface: RelationshipSurface.profile,
+        targetUserId: 'person-b',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(explanation, findsOneWidget);
+  });
   testWidgets(
     'incoming button accepts exact interest; Connect remains independent',
     (tester) async {

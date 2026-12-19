@@ -107,6 +107,9 @@ class ConnectProfileController extends ChangeNotifier {
   int? get pairVersion => _read.value?.pairVersion;
   int? get targetFriendCount => ready ? _read.value?.targetFriendCount : null;
   String? get requestId => _read.value?.connectionRequestId;
+  String? get incomingInterestId => interestPanel == InterestPanel.incoming
+      ? _read.value?.interestRequestId
+      : null;
   String? get friendshipId => _read.value?.friendshipId;
   ProfileRelationshipState get state => ProfileRelationshipState.fromRead(
     hidden ? const SocialRelationshipRead.unavailable() : _read,
