@@ -5,8 +5,13 @@ import 'story_model.dart';
 class StoryVisibilityChange {
   final String userId;
   final bool blocked;
+  final bool homeOnly;
 
-  const StoryVisibilityChange(this.userId, {required this.blocked});
+  const StoryVisibilityChange(
+    this.userId, {
+    required this.blocked,
+    this.homeOnly = false,
+  });
 
   List<StoryGroup> apply(List<StoryGroup> groups) => blocked
       ? groups
@@ -20,7 +25,15 @@ class StoryVisibilityChange {
 class StoryVisibility {
   static final changes = ValueNotifier<StoryVisibilityChange?>(null);
 
-  static void changed(String userId, {required bool blocked}) {
-    changes.value = StoryVisibilityChange(userId, blocked: blocked);
+  static void changed(
+    String userId, {
+    required bool blocked,
+    bool homeOnly = false,
+  }) {
+    changes.value = StoryVisibilityChange(
+      userId,
+      blocked: blocked,
+      homeOnly: homeOnly,
+    );
   }
 }

@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:kmstry_frontend/features/people/data/friendship_changes.dart';
+import 'package:kmstry_frontend/features/stories/presentation/story_viewer_page.dart';
 import 'package:kmstry_frontend/core/network/api_client.dart';
 import 'package:kmstry_frontend/features/content_moderation/data/pending_public_media.dart';
 import 'package:kmstry_frontend/features/home/presentation/personal_home_page.dart';
@@ -223,6 +225,45 @@ void main() {
     expect(stories.ownCalls, 1);
     expect(events.todayCalls, 1);
   }
+
+  testWidgets(
+    'social invalidation hides only personal stories and rejects older pending reads',
+    (tester) async {
+      final person = _story('person-b', venue: false);
+      final venue = _story('person-b');
+      await openHome(tester);
+      await seed(tester, groups: [person, venue]);
+      FriendshipChanges.invalidated('person-b');
+      await tester.pumpAndSettle();
+      expect(find.text('Friend story'), findsNothing);
+      expect(find.text('person-b story'), findsOneWidget);
+      expect(stories.reads, hasLength(2));
+      FriendshipChanges.invalidated('person-b');
+      await tester.pumpAndSettle();
+      stories.reads[1].complete([person, venue]);
+      stories.reads[2].complete([venue]);
+      await tester.pumpAndSettle();
+      expect(find.text('Friend story'), findsNothing);
+      expect(find.text('person-b story'), findsOneWidget);
+      expect(stories.ownCalls, 1);
+    },
+  );
+
+  testWidgets(
+    'tapping a cached Home personal story revalidates and cannot open a removed connection',
+    (tester) async {
+      await openHome(tester);
+      await seed(tester, groups: [_story('person-b', venue: false)]);
+      await tester.tap(find.text('Friend story'));
+      await tester.pumpAndSettle();
+      expect(stories.reads, hasLength(2));
+      expect(find.byType(StoryViewerPage), findsNothing);
+      stories.reads.last.complete([]);
+      await tester.pumpAndSettle();
+      expect(find.byType(StoryViewerPage), findsNothing);
+      expect(find.text('Friend story'), findsNothing);
+    },
+  );
 
   testWidgets(
     'follow immediately moves known nearby events and refreshes venue stories on retained Home',

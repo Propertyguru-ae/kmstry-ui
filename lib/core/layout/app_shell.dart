@@ -84,6 +84,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   PersonalAvatarSelection _avatarSelection = const PersonalAvatarSelection();
   int _userLoadRequest = 0;
   int _unreadNotificationCount = 0;
+  int _notificationRevision = 0;
   int _unreadDmCount = 0;
   final NotificationRepository _notificationRepo = NotificationRepository();
   final NotificationRealtimeService _notificationRealtime =
@@ -343,17 +344,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _loadUnreadNotificationCount() async {
+    final revision = ++_notificationRevision;
+    final scope = _notificationRepo.scope;
+    bool current() =>
+        mounted &&
+        revision == _notificationRevision &&
+        scope == _notificationRepo.scope;
     try {
       final count = await _notificationRepo.getUnreadCount();
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _unreadNotificationCount = count);
     } catch (_) {
+      if (!current()) return;
       try {
         final list = await _notificationRepo.getNotifications(limit: 50);
-        if (!mounted) return;
-        final count = list
-            .where((n) => !n.isRead && n.type != 'new_message')
-            .length;
+        if (!current()) return;
+        final now = DateTime.now();
+        final count = list.where((n) => !n.isRead && n.inInboxAt(now)).length;
         setState(() => _unreadNotificationCount = count);
       } catch (_) {}
     }
@@ -451,22 +458,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (!mounted) return;
       // A late socket delivery may describe an already removed connection.
       // Fetch its current badge count instead of replaying an old count.
-      if (envelope.isConnectionNotice) {
+      if (envelope.requiresSourceRefresh) {
         _scheduleNotificationRefresh();
         return;
       }
       switch (envelope.event) {
         case 'notification.created':
-          if (!_applyNotificationUnreadPatch(envelope.payload)) {
-            final type = _readStringField(envelope.payload, const ['type']);
-            if (type != 'new_message') {
-              setState(() {
-                _unreadNotificationCount += 1;
-              });
-            }
-          }
-          return;
         case 'friendship.changed':
+        case 'social.relationship.changed':
         case 'notification.invalidated':
         case 'notification.updated':
         case 'notification.read':
@@ -549,6 +548,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (unread == null) return false;
     if (!mounted) return true;
     setState(() {
+      _notificationRevision++;
       _unreadNotificationCount = unread < 0 ? 0 : unread;
     });
     return true;
@@ -614,7 +614,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       final isVenueCtx = hasRejectedClaim
           ? true
           : lastContext == 'VENUE' && hasVenueContext;
-      if (!isVenueCtx && context.personalSetupIncomplete &&
+      if (!isVenueCtx &&
+          context.personalSetupIncomplete &&
           (context.hasPersonalProfile || lastContext == 'PERSONAL')) {
         // Also protect direct shell entry (e.g. restored routes/deep links).
         Navigator.of(this.context).pushReplacementNamed(AuthRoutes.authGate);
@@ -827,7 +828,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final colors = theme.colorScheme;
 
     final activeVenues = _memberVenues.where((v) => v.isActive).toList();
-    final pendingVenues = _memberVenues.where((v) => v.isPending || v.isRegistrationDraft).toList();
+    final pendingVenues = _memberVenues
+        .where((v) => v.isPending || v.isRegistrationDraft)
+        .toList();
 
     showModalBottomSheet(
       context: context,
@@ -944,7 +947,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                                   borderRadius: BorderRadius.circular(20),
                                 ),
                                 child: Text(
-                                  venue.isRegistrationDraft ? 'Documents needed' : 'Pending',
+                                  venue.isRegistrationDraft
+                                      ? 'Documents needed'
+                                      : 'Pending',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,
@@ -1044,8 +1049,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                           : _personalAccountLabel,
                       style: TextStyle(color: colors.onSurface),
                     ),
-                    subtitle: _isVenueContext && _hasPersonalProfile &&
-                            MeContextModel.fromMe(_avatarMe ?? {}).personalSetupIncomplete
+                    subtitle:
+                        _isVenueContext &&
+                            _hasPersonalProfile &&
+                            MeContextModel.fromMe(
+                              _avatarMe ?? {},
+                            ).personalSetupIncomplete
                         ? const Text('Finish setup')
                         : null,
                     trailing: !_isVenueContext
@@ -1118,6 +1127,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return NotificationUnreadScope(
       unreadCount: _unreadNotificationCount,
       updateUnreadCount: (count) {
+        _notificationRevision++;
         if (_unreadNotificationCount != count) {
           setState(() => _unreadNotificationCount = count);
         }

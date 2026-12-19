@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:kmstry_frontend/core/notifications/relationship_notification_copy.dart';
 import 'package:kmstry_frontend/core/performance/performance_diagnostics.dart';
 import 'package:kmstry_frontend/core/ui/app_back_button.dart';
 import 'package:kmstry_frontend/core/ui/premium_feedback.dart';
@@ -21,6 +22,7 @@ import 'package:kmstry_frontend/features/venue/presentation/venue_team_page.dart
 import 'package:kmstry_frontend/features/venue/presentation/venue_claim_rejected_page.dart';
 import 'package:kmstry_frontend/core/venue/venue_session.dart';
 import 'package:kmstry_frontend/features/content_moderation/data/pending_public_media.dart';
+import 'social_notice_page.dart';
 
 const _kKmstryBlue = Color(0xFF1A9FE8);
 const _kKmstryTeal = Color(0xFF1FD9A8);
@@ -43,7 +45,8 @@ class NotificationPage extends StatefulWidget {
   State<NotificationPage> createState() => _NotificationPageState();
 }
 
-class _NotificationPageState extends State<NotificationPage> {
+class _NotificationPageState extends State<NotificationPage>
+    with WidgetsBindingObserver {
   late final _repo = widget.repository ?? NotificationRepository();
   late final _matchRepo = widget.matchRepository ?? MatchRepository();
   late final _authRepo = widget.authRepository ?? AuthRepository();
@@ -55,7 +58,15 @@ class _NotificationPageState extends State<NotificationPage> {
   String? _error;
   String _activeContextType = 'PERSONAL';
   String? _activeVenueId;
-  static const int _daysWindow = 30;
+  static const _pageSize = 50;
+  NotificationModel? _nextPage;
+  final _viewport = GlobalKey();
+  final _unreadRows = <String, GlobalKey>{};
+  bool _receiptScheduled = false;
+  bool _checkAfterReceipt = false;
+  int? _snapshotGeneration;
+  String? _snapshotVenue;
+
   StreamSubscription<NotificationRealtimeEnvelope>? _eventsSub;
   StreamSubscription<ChatRealtimeConnectionState>? _stateSub;
   Future<void>? _readFlight;
@@ -72,6 +83,7 @@ class _NotificationPageState extends State<NotificationPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bindRealtime();
     unawaited(_realtime.ensureConnected());
     _loadNotifications();
@@ -79,12 +91,24 @@ class _NotificationPageState extends State<NotificationPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _eventsSub?.cancel();
     _stateSub?.cancel();
     super.dispose();
   }
 
-  Future<void> _loadNotifications() {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_readFlight != null) {
+        _reloadAfterRead = true;
+      } else {
+        unawaited(_loadNotifications());
+      }
+    }
+  }
+
+  Future<void> _loadNotifications({NotificationModel? before}) {
     if (!mounted) return Future.value();
     final existing = _readFlight;
     if (existing != null) return existing;
@@ -92,7 +116,7 @@ class _NotificationPageState extends State<NotificationPage> {
     read =
         PerformanceDiagnostics.pageLoad(
           PerformancePage.notifications,
-          () => _loadNotificationsUnmeasured(),
+          () => _loadNotificationsUnmeasured(before),
           isMounted: () => mounted,
         ).whenComplete(() {
           if (identical(_readFlight, read)) _readFlight = null;
@@ -104,7 +128,7 @@ class _NotificationPageState extends State<NotificationPage> {
     return _readFlight = read;
   }
 
-  Future<void> _loadNotificationsUnmeasured() async {
+  Future<void> _loadNotificationsUnmeasured(NotificationModel? before) async {
     final generation = PendingPublicMediaService.instance.sessionGeneration;
     final venueId = VenueSession.instance.venueId;
     _eventsDuringRead.clear();
@@ -117,7 +141,7 @@ class _NotificationPageState extends State<NotificationPage> {
       // retains its fallback, but account/context validation must succeed.
       final results = await Future.wait<Object>([
         _authRepo.getMe(),
-        _repo.getNotifications(limit: 50),
+        _repo.getNotifications(limit: _pageSize, before: before),
         _optionalMatches(),
       ]);
       if (!_currentRead(generation, venueId) || _reloadAfterRead) return;
@@ -142,9 +166,10 @@ class _NotificationPageState extends State<NotificationPage> {
           if (m.userId.isNotEmpty) m.userId: m,
       };
 
-      final asRead = list
+      final now = DateTime.now();
+      final visible = list
           .where(_isVisibleForCurrentContext)
-          .where((n) => n.type != 'new_message')
+          .where((n) => n.inInboxAt(now))
           .map(
             (n) => NotificationModel(
               id: n.id,
@@ -168,9 +193,20 @@ class _NotificationPageState extends State<NotificationPage> {
       setState(() {
         // A realtime event received while the snapshot was in flight must not
         // disappear when that older snapshot finishes.
-        final merged = {for (final n in asRead) n.id: n};
+        final merged = {
+          if (before != null &&
+              _snapshotGeneration == generation &&
+              _snapshotVenue == venueId)
+            for (final n in _list) n.id: n,
+          for (final n in visible) n.id: n,
+        };
+        _snapshotGeneration = generation;
+        _snapshotVenue = venueId;
+        _nextPage = list.length == _pageSize ? list.last : null;
+        if (before == null) _unreadRows.clear();
         for (final n in _eventsDuringRead.values) {
-          if (_isVisibleForCurrentContext(n) &&
+          if (n.inInboxAt(now) &&
+              _isVisibleForCurrentContext(n) &&
               !_isStaleInterestedAfterMatch(n)) {
             merged[n.id] = n;
           }
@@ -179,9 +215,7 @@ class _NotificationPageState extends State<NotificationPage> {
           ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
         _loading = false;
       });
-      // Painting the list never waits for the read-receipt write. The bell is
-      // only cleared after a successful server acknowledgment, not on failure.
-      unawaited(_markVisibleRead(generation, venueId));
+      _scheduleReceipt();
     } catch (e) {
       if (!_currentRead(generation, venueId)) return;
       setState(() {
@@ -199,27 +233,69 @@ class _NotificationPageState extends State<NotificationPage> {
     }
   }
 
-  Future<void> _markVisibleRead(int generation, String? venueId) {
-    if (!_currentRead(generation, venueId)) return Future.value();
-    final existing = _markReadFlight;
-    if (existing != null) return existing;
-    final visibleIds = _list.map((n) => n.id).toSet();
+  // ListView builds rows beyond the viewport. Only acknowledge rows
+  // actually painted on the current route, including after scrolling.
+  void _scheduleReceipt() {
+    if (_receiptScheduled) return;
+    _receiptScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _receiptScheduled = false;
+      final generation = _snapshotGeneration;
+      final venueId = _snapshotVenue;
+      if (generation == null ||
+          !_currentRead(generation, venueId) ||
+          _loading ||
+          ModalRoute.of(context)?.isCurrent == false ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused) {
+        return;
+      }
+      if (_markReadFlight != null) {
+        _checkAfterReceipt = true;
+        return;
+      }
+      final viewport = _viewport.currentContext?.findRenderObject();
+      if (viewport is! RenderBox || !viewport.hasSize) return;
+      final bounds = Offset.zero & viewport.size;
+      final visible = <NotificationModel>[];
+      for (final n in _list) {
+        if (n.isRead) continue;
+        final row = _unreadRows[n.id]?.currentContext?.findRenderObject();
+        if (row is! RenderBox || !row.attached || !row.hasSize) continue;
+        final origin = row.localToGlobal(Offset.zero, ancestor: viewport);
+        if (bounds.overlaps(origin & row.size)) visible.add(n);
+      }
+      if (visible.isNotEmpty) {
+        unawaited(_markVisibleRead(generation, venueId, visible));
+      }
+    });
+  }
+
+  Future<void> _markVisibleRead(
+    int generation,
+    String? venueId,
+    List<NotificationModel> visible,
+  ) {
+    final versions = {for (final item in visible) item.id: item.createdAt};
     final unreadRevision = _unreadEventRevision;
     late final Future<void> read;
     read =
         (() async {
           try {
-            await _repo.markAllAsRead();
+            final receipt = await _repo.markVisibleAsRead(visible);
             if (!mounted || !_currentRead(generation, venueId)) return;
             // A realtime count (including a newly arrived notification) is newer
             // than our local receipt assumption; never overwrite it with zero.
             if (unreadRevision == _unreadEventRevision) {
-              NotificationUnreadScope.of(context)?.updateUnreadCount(0);
+              NotificationUnreadScope.of(
+                context,
+              )?.updateUnreadCount(receipt.unreadCount);
             }
             setState(() {
               _list = _list
                   .map(
-                    (n) => !visibleIds.contains(n.id)
+                    (n) =>
+                        !receipt.updatedIds.contains(n.id) ||
+                            versions[n.id] != n.createdAt
                         ? n
                         : NotificationModel(
                             id: n.id,
@@ -242,6 +318,11 @@ class _NotificationPageState extends State<NotificationPage> {
           }
         })().whenComplete(() {
           if (identical(_markReadFlight, read)) _markReadFlight = null;
+          if (_checkAfterReceipt && mounted) {
+            _checkAfterReceipt = false;
+            _scheduleReceipt();
+            WidgetsBinding.instance.ensureVisualUpdate();
+          }
         });
     return _markReadFlight = read;
   }
@@ -271,7 +352,7 @@ class _NotificationPageState extends State<NotificationPage> {
     _eventsSub = _realtime.events.listen((envelope) {
       if (!mounted) return;
       final unread = _readUnreadCount(envelope.payload);
-      if (unread != null && !envelope.isConnectionNotice) {
+      if (unread != null && !envelope.requiresSourceRefresh) {
         _unreadEventRevision++;
         NotificationUnreadScope.of(context)?.updateUnreadCount(unread);
       }
@@ -285,6 +366,7 @@ class _NotificationPageState extends State<NotificationPage> {
           }
           return;
         case 'friendship.changed':
+        case 'social.relationship.changed':
         case 'notification.invalidated':
           final peer = envelope.payload['otherUserId'];
           if (envelope.payload['active'] == false &&
@@ -331,13 +413,16 @@ class _NotificationPageState extends State<NotificationPage> {
     // via unreadCount field above; nothing to insert into the list.
     if (notificationMap['id'] == null) return true;
     final model = NotificationModel.fromJson(notificationMap);
-    if (model.type == 'match_created') {
+    if (model.type == 'match_created' ||
+        model.type == 'liked_you' ||
+        model.type == 'interested' ||
+        model.isSocialNotice) {
       if (_readFlight != null) _reloadAfterRead = true;
       return false; // Refresh from the same visibility rule as the badge.
     }
     // 'system' type entries are internal signals, not displayable notifications.
     if (model.type == 'system') return true;
-    if (model.type == 'new_message') return true;
+    if (!model.inInboxAt(DateTime.now())) return true;
     // Context validation may still be pending on first opening. Buffer the
     // event now, then filter it against the validated context before painting.
     if (_readFlight != null) _eventsDuringRead[model.id] = model;
@@ -354,6 +439,7 @@ class _NotificationPageState extends State<NotificationPage> {
       }
       _list.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     });
+    _scheduleReceipt();
     return true;
   }
 
@@ -363,7 +449,7 @@ class _NotificationPageState extends State<NotificationPage> {
         n.type == 'match_created' ||
         n.type == 'liked_you' ||
         n.type == 'interested';
-    if (!verifiesRelationship) return _openNotification(n);
+    if (!verifiesRelationship && !n.isSocialNotice) return _openNotification(n);
     setState(() => _openingNotice = n.id);
     try {
       await _openNotification(n);
@@ -374,6 +460,30 @@ class _NotificationPageState extends State<NotificationPage> {
 
   Future<void> _openNotification(NotificationModel n) async {
     final data = _profileContextData(n);
+
+    if (n.isSocialNotice) {
+      final reference = n.socialNotice;
+      if (reference == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('This notification is no longer available.'),
+          ),
+        );
+        return;
+      }
+      final scope = _repo.scope;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SocialNoticePage(
+            notice: reference,
+            repository: _repo,
+            expectedScope: scope,
+          ),
+        ),
+      );
+      if (mounted && _repo.scope == scope) unawaited(_loadNotifications());
+      return;
+    }
 
     if (n.type == 'report_update') {
       final raw = data['contentRemoved'] ?? data['content_removed'];
@@ -838,11 +948,31 @@ class _NotificationPageState extends State<NotificationPage> {
     return source;
   }
 
-  String _displayTitle(NotificationModel n) =>
-      n.type == 'match_created' ? 'Connection made' : n.title;
+  /// In-app copy uses the sender returned by the authenticated inbox read.
+  /// Stored/push copy stays generic, and realtime social events trigger a read.
+  String? _socialRequestSenderName(NotificationModel n) {
+    if (n.type != 'connect_requested' && n.type != 'interest_requested') {
+      return null;
+    }
+    final sender = _asMap(n.data?['relatedUser']);
+    final target = n.socialNotice?.targetUserId;
+    if (sender == null || target == null || sender['id'] != target) return null;
+    return _firstNonEmptyString(sender, const ['fullName', 'username']);
+  }
+
+  String _displayTitle(NotificationModel n) => n.type == 'match_created'
+      ? 'Connection made'
+      : _socialRequestSenderName(n) ?? n.title;
 
   String _displayBody(NotificationModel n) {
-    if (n.type != 'match_created') return n.body;
+    if (_socialRequestSenderName(n) != null) {
+      return n.type == 'interest_requested'
+          ? 'Is interested in you at this venue.'
+          : 'Sent you a connection request.';
+    }
+    if (n.type != 'match_created') {
+      return relationshipNotificationBody(n.type, n.body);
+    }
     final data = _profileContextData(n);
     final related = _asMap(data['relatedUser']);
     final name =
@@ -861,10 +991,17 @@ class _NotificationPageState extends State<NotificationPage> {
   IconData _iconForType(String type) {
     switch (type) {
       case 'match_created':
+      case 'connect_accepted':
         return Icons.auto_awesome_rounded;
+      case 'connect_requested':
+      case 'liked_you':
+      case 'interested':
+        return Icons.person_add_alt_1_rounded;
+      case 'temporary_chat_started':
+        return Icons.mark_chat_read_outlined;
       case 'new_message':
         return Icons.chat_bubble_outline;
-      case 'liked_you':
+      case 'interest_requested':
         return Icons.favorite_rounded;
       case 'venue_claim_approved':
         return Icons.store_rounded;
@@ -938,10 +1075,7 @@ class _NotificationPageState extends State<NotificationPage> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final now = DateTime.now();
-    final cutoff = now.subtract(const Duration(days: _daysWindow));
-    final recentList = _list
-        .where((n) => !n.createdAt.isBefore(cutoff))
-        .toList();
+    final recentList = _list.where((n) => n.inInboxAt(now)).toList();
     if (_loading && _list.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -969,20 +1103,42 @@ class _NotificationPageState extends State<NotificationPage> {
         ),
       );
     }
-    if (recentList.isEmpty) {
+    if (recentList.isEmpty && _nextPage == null) {
       return _NotificationsEmptyState(
         isDark: theme.brightness == Brightness.dark,
       );
     }
     return RefreshIndicator(
       onRefresh: _loadNotifications,
-      child: ListView.builder(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        itemCount: recentList.length,
-        itemBuilder: (context, index) {
-          final n = recentList[index];
-          return _buildNotificationItem(n);
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification is ScrollEndNotification) _scheduleReceipt();
+          return false;
         },
+        child: SizedBox.expand(
+          key: _viewport,
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            itemCount: recentList.length + (_nextPage == null ? 0 : 1),
+            itemBuilder: (context, index) {
+              if (index == recentList.length) {
+                return TextButton(
+                  onPressed: _loading
+                      ? null
+                      : () => _loadNotifications(before: _nextPage),
+                  child: Text(_error == null ? 'Load more' : 'Retry'),
+                );
+              }
+              final n = recentList[index];
+              final child = _buildNotificationItem(n);
+              if (n.isRead) return child;
+              return SizedBox(
+                key: _unreadRows.putIfAbsent(n.id, () => GlobalKey()),
+                child: child,
+              );
+            },
+          ),
+        ),
       ),
     );
   }

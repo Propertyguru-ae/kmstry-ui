@@ -8,6 +8,8 @@ import 'package:kmstry_frontend/core/network/api_client.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:kmstry_frontend/core/storage/secure_storage.dart';
+import 'package:kmstry_frontend/features/people/data/friendship_changes.dart';
+import 'package:kmstry_frontend/features/stories/data/story_visibility.dart';
 
 class _Socket extends io.Socket {
   _Socket(String url, Map<String, dynamic> options)
@@ -44,6 +46,48 @@ class _Socket extends io.Socket {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'social invalidations reach subscribers once without suppressing a chat event',
+    () async {
+      late _Socket socket;
+      final service = ChatRealtimeService.forTest(
+        tokenProvider: () async => 'token',
+        refreshToken: () async => null,
+        deviceTokenProvider: () async => null,
+        headerProvider: ({String? accessToken}) async => {},
+        socketFactory: (url, options) => socket = _Socket(url, options),
+      );
+      final events = <ChatRealtimeEnvelope>[];
+      final revision = FriendshipChanges.revision;
+      final subscription = service.events.listen(events.add);
+      await service.connectWithToken(token: 'token');
+      for (final event in [
+        'social.relationship.changed',
+        'notification.invalidated',
+        'chat.updated',
+      ]) {
+        final payload = {
+          'eventId': 'job:$event',
+          'otherUserId': 'person-b',
+          'chatId': 'chat-1',
+        };
+        socket.emitEvent([event, payload]);
+        socket.emitEvent([event, payload]);
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(events.map((e) => e.event), [
+        'social.relationship.changed',
+        'notification.invalidated',
+        'chat.updated',
+      ]);
+      expect(FriendshipChanges.revision, revision + 1);
+      expect(FriendshipChanges.changes.value?.userId, '');
+      expect(StoryVisibility.changes.value?.homeOnly, true);
+      expect(StoryVisibility.changes.value?.userId, 'person-b');
+      await subscription.cancel();
+      await service.dispose();
+    },
+  );
   test(
     'photo updates and authenticated catch-up reach subscribers, duplicates do not',
     () async {

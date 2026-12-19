@@ -160,6 +160,9 @@ class AuthRepository {
   static const _getMeCacheTtl = Duration(seconds: 6);
   static int _meCacheGeneration = 0;
   static int _meContextGeneration = 0;
+
+  /// Read-only fence for personal actions started before an account-context switch.
+  static int get contextRevision => _meContextGeneration;
   static _MeReadScope? _getMeCacheScope;
   static _MeReadFlight? _getMeFlight;
 

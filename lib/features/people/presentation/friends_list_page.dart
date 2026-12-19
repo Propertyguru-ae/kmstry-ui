@@ -1,5 +1,8 @@
 import 'dart:async';
 import '../data/friendship_changes.dart';
+import '../data/connect_repository.dart';
+import 'connect_profile_controller.dart';
+import 'remove_connection_dialog.dart';
 import 'block_user_dialog.dart';
 import 'find_friends_page.dart';
 import 'remove_friend_dialog.dart';
@@ -19,9 +22,15 @@ import 'package:kmstry_frontend/core/ui/primary_button.dart';
 /// Profildeki "Friends" istatistiğine basınca açılan liste.
 /// Kullanıcının eşleştiği (match) kişileri listeler + isimle arama.
 class FriendsListPage extends StatefulWidget {
-  const FriendsListPage({super.key, this.repository, this.checkinRepository});
+  const FriendsListPage({
+    super.key,
+    this.repository,
+    this.checkinRepository,
+    this.connectRepository,
+  });
   final MatchRepository? repository;
   final CheckinRepository? checkinRepository;
+  final ConnectRepository? connectRepository;
 
   @override
   State<FriendsListPage> createState() => _FriendsListPageState();
@@ -32,6 +41,7 @@ class _FriendsListPageState extends State<FriendsListPage>
   late final MatchRepository _repo = widget.repository ?? MatchRepository();
   late final CheckinRepository _checkinRepo =
       widget.checkinRepository ?? CheckinRepository();
+  late final _connectRepo = widget.connectRepository ?? ConnectRepository();
   final _busy = <String>{};
   final _submitting = <String>{};
   int _loadVersion = 0;
@@ -65,19 +75,24 @@ class _FriendsListPageState extends State<FriendsListPage>
 
   Future<void> _load({bool silent = false}) async {
     final version = ++_loadVersion;
+    final scope = _connectRepo.scope;
     setState(() {
       if (!silent) _loading = true;
       _error = null;
     });
     try {
       final matches = await _repo.getMatches();
-      if (!mounted || version != _loadVersion) return;
+      if (!mounted || version != _loadVersion || scope != _connectRepo.scope) {
+        return;
+      }
       setState(() {
-        _all = matches;
+        _all = matches.where((m) => m.isDurableFriend).toList();
         _loading = false;
       });
     } catch (_) {
-      if (!mounted || version != _loadVersion) return;
+      if (!mounted || version != _loadVersion || scope != _connectRepo.scope) {
+        return;
+      }
       setState(() {
         _error = 'Could not load friends.';
         _loading = false;
@@ -106,6 +121,7 @@ class _FriendsListPageState extends State<FriendsListPage>
       title: friend.fullName,
       subtitle: username.isEmpty ? null : '@$username',
       onRemoveFriend: () => unawaited(_removeFriend(friend)),
+      removeLabel: friend.usesConnect ? 'Remove connection' : 'Remove friend',
       onReport: () => unawaited(_reportFriend(friend)),
       onToggleBlock: () => unawaited(_blockFriend(friend)),
     );
@@ -129,6 +145,26 @@ class _FriendsListPageState extends State<FriendsListPage>
 
   Future<void> _removeFriend(MatchItem friend) =>
       _runFriendAction(friend, () async {
+        if (friend.usesConnect) {
+          final controller = ConnectProfileController(
+            target: friend.userId,
+            repository: _connectRepo,
+            initial: friend.socialRelationship,
+          );
+          try {
+            await controller.initialize();
+            if (!mounted || !controller.scopeValid) return;
+            await showRemoveConnectionDialog(
+              context,
+              controller: controller,
+              name: friend.fullName,
+            );
+          } finally {
+            controller.dispose();
+            if (mounted) unawaited(_load(silent: true));
+          }
+          return;
+        }
         try {
           final confirmed = await confirmRemoveFriend(context, friend.fullName);
           if (!confirmed || !mounted) return;
@@ -217,6 +253,7 @@ class _FriendsListPageState extends State<FriendsListPage>
           otherUserId: match.userId,
           otherName: match.fullName,
           otherPhotoUrl: match.userPhotoUrl ?? '',
+          requireSocialAccess: match.usesConnect,
         ),
       ),
     );
@@ -234,6 +271,9 @@ class _FriendsListPageState extends State<FriendsListPage>
           userUsername: match.username,
           isMatchedHint: true,
           chatIdHint: match.chatId,
+          initialSocialRelationship: match.usesConnect
+              ? match.socialRelationship
+              : null,
           fallbackBio: (bio != null && bio.isNotEmpty) ? bio : null,
           hintVenueId: match.venueId,
           hintVenueName: match.venueName,
@@ -361,8 +401,7 @@ class _FriendsListPageState extends State<FriendsListPage>
         child: EmptyStateMessage(
           icon: Icons.group_rounded,
           title: 'No friends yet',
-          subtitle:
-              'Find people by username. When you both choose Interested, they’ll appear here.',
+          subtitle: 'Find people by username. Your connections appear here.',
           action: PrimaryButton(
             label: 'Find friends',
             onPressed: () => unawaited(_openFindFriends()),

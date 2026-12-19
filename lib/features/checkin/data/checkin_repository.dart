@@ -962,12 +962,19 @@ class CheckinRepository {
   /// Kullanıcının aktif check-in'ini manuel olarak kapatır.
   /// Backend: DELETE /checkins/:id
   Future<void> checkout(String checkinId) async {
+    final session = PendingPublicMediaService.instance.sessionGeneration;
     final token = await SecureStorage.getAccessToken();
     if (token == null) throw Exception('Not authenticated');
     await _api.delete(
       '/checkins/$checkinId',
       headers: {'Authorization': 'Bearer $token'},
     );
+    if (!PendingPublicMediaService.instance.isCurrentSession(session)) return;
+    final active = ActiveCheckinService();
+    // Do not clear a newer visit if an older checkout finishes late.
+    if (!active.hasActiveCheckin || active.activeCheckinId == checkinId) {
+      active.clear(notifyIfEmpty: true);
+    }
   }
 
   /// Withdraw the first Moment and close its check-in, even after late approval.

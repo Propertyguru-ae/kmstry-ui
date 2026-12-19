@@ -1,4 +1,13 @@
 import '../../people/data/friendship_changes.dart';
+import '../../people/data/connect_repository.dart';
+import '../../people/data/social_relationship.dart';
+import '../../people/presentation/connect_profile_actions.dart';
+import '../../people/presentation/connect_profile_controller.dart';
+import '../../people/presentation/remove_connection_dialog.dart';
+import '../../people/presentation/visit_interest_panel.dart';
+import '../../notifications/data/social_notification.dart';
+import '../../notifications/data/notification_realtime_service.dart';
+import '../../chat/data/chat_realtime_service.dart';
 import '../../people/data/match_item_model.dart';
 import '../../people/presentation/block_user_dialog.dart';
 import '../../people/presentation/remove_friend_dialog.dart';
@@ -104,7 +113,16 @@ class ProfilePreviewPage extends StatefulWidget {
   final String? hintVenuePhoto;
   final bool hideVenueInfo;
   final CheckinRepository? checkinRepository;
+  final VenueCheckinRepository? venueCheckinRepository;
   final MatchRepository? matchRepository;
+  final ConnectRepository? connectRepository;
+  final SocialRelationshipRead? initialSocialRelationship;
+
+  /// Chat/search already identified a versioned relationship. Never infer
+  /// visit access from a chat ID or a cached search result.
+  final bool verifyVisitOnOpen;
+  final SocialNoticeRef? socialNotice;
+  final NotificationRealtimeService? realtimeService;
 
   const ProfilePreviewPage({
     super.key,
@@ -125,7 +143,13 @@ class ProfilePreviewPage extends StatefulWidget {
     this.hintVenuePhoto,
     this.hideVenueInfo = false,
     this.checkinRepository,
+    this.venueCheckinRepository,
     this.matchRepository,
+    this.connectRepository,
+    this.initialSocialRelationship,
+    this.verifyVisitOnOpen = false,
+    this.socialNotice,
+    this.realtimeService,
   }) : assert(
          checkinId != null || userId != null,
          'Either checkinId or userId must be provided.',
@@ -139,7 +163,14 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     with WidgetsBindingObserver {
   late final _repo = widget.checkinRepository ?? CheckinRepository();
   late final _matchRepo = widget.matchRepository ?? MatchRepository();
-  final _venueRepo = VenueCheckinRepository();
+  late final _connectRepo = widget.connectRepository ?? ConnectRepository();
+  ConnectProfileController? _connect;
+  late final _notificationRealtime =
+      widget.realtimeService ?? NotificationRealtimeService();
+  StreamSubscription<NotificationRealtimeEnvelope>? _socialEvents;
+  StreamSubscription<ChatRealtimeConnectionState>? _socialStates;
+  late final _venueRepo =
+      widget.venueCheckinRepository ?? VenueCheckinRepository();
   final _venueContextRepository = VenueContextRepository();
   static const Color _darkBg = Color(0xFF0B0F17);
   static const Color _darkSurface = Color(0xFF161C28);
@@ -153,6 +184,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
 
   /// When false: viewer is not at this venue (no active check-in here) -> hide posts & vibe.
   bool _showPostsAndVibe = false;
+  bool _momentsLoadFailed = false;
   bool _isBlocked = false;
   // Karşı taraf BENİ blokladıysa true. Backend, iki yönlü blokta profili 403
   // (`Profile unavailable`) ile reddeder — bunu yakalayıp mesaj butonunu iki
@@ -311,12 +343,47 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     FriendshipChanges.changes.addListener(_onFriendshipChanged);
+    if (widget.initialSocialRelationship != null && widget.userId != null) {
+      _observeConnect(widget.initialSocialRelationship!, widget.userId!);
+    }
+    _socialEvents = _notificationRealtime.events.listen((event) {
+      if (!mounted || _connect == null) return;
+      if (event.event == 'social.relationship.changed' &&
+          event.payload['otherUserId'] == _connect!.target) {
+        // The shared socket already invalidated this profile synchronously.
+        if (_lastRelationshipEvent != null &&
+            event.payload['eventId'] == _lastRelationshipEvent) {
+          return;
+        }
+        unawaited(_connect!.invalidate());
+      } else if (event.event == 'socket.reconnected') {
+        unawaited(_connect!.invalidate());
+      } else if (_connect!.legacyMode &&
+          (event.payload['otherUserId'] == null ||
+              event.payload['otherUserId'] == _connect!.target) &&
+          (event.event == 'notification.invalidated' ||
+              event.event == 'friendship.changed')) {
+        // Old clients invalidate notifications without a target ID. Reread;
+        // the event itself never grants a connection or permission to chat.
+        unawaited(_connect!.invalidate());
+      }
+    });
+    _socialStates = _notificationRealtime.connectionState.listen((state) {
+      if (mounted &&
+          _connect != null &&
+          state == ChatRealtimeConnectionState.connected) {
+        unawaited(_connect!.invalidate());
+      }
+    });
     _warmUndoQuota();
     _loadProfile();
   }
 
   @override
   void dispose() {
+    _socialEvents?.cancel();
+    _socialStates?.cancel();
+    _connect?.dispose();
     _slowAcceptTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     FriendshipChanges.changes.removeListener(_onFriendshipChanged);
@@ -326,17 +393,47 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      if (_connect != null) unawaited(_connect!.resume());
       _warmUndoQuota();
       unawaited(_loadProfile());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _connect?.suspend();
     }
   }
+
+  String? _lastRelationshipEvent;
+  int? _lastProfileChangeVersion;
 
   void _onFriendshipChanged() {
     final change = FriendshipChanges.changes.value;
     if (!mounted || change == null) return;
-    ProfilePreviewPage._actionStateCacheByUserId.remove(change.userId);
-    if (change.userId.isNotEmpty &&
-        change.userId != (_profile?.user.id ?? widget.userId)) {
+    final peer = change.invalidatedPeer ?? change.userId;
+    ProfilePreviewPage._actionStateCacheByUserId.remove(peer);
+    if (peer.isNotEmpty && peer != (_profile?.user.id ?? widget.userId)) {
+      return;
+    }
+    if (_connect != null) {
+      _lastRelationshipEvent = change.eventId;
+      final version = change.pairVersion;
+      final refreshed = _connect!.invalidateVersion(version);
+      if (version != null && version == _lastProfileChangeVersion) return;
+      _lastProfileChangeVersion = version;
+      // Profile totals require another read of the same pair. Prioritize
+      // access and avoid competing for the pair lock on a live update.
+      if (version == null) {
+        unawaited(_loadProfile());
+      } else {
+        unawaited(
+          refreshed.then((_) async {
+            if (mounted &&
+                _connect?.scopeValid == true &&
+                _lastProfileChangeVersion == version) {
+              await _loadProfile();
+            }
+          }),
+        );
+      }
       return;
     }
     _ignoreMatchedHint = true;
@@ -369,6 +466,10 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   }
 
   Future<void> _refreshFriendship() async {
+    if (_connect != null) {
+      if (mounted) setState(() => _checkingFriendship = false);
+      return;
+    }
     final userId = _profile?.user.id ?? widget.userId;
     if (userId == null ||
         _profileUnavailable ||
@@ -415,6 +516,68 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   }
 
   Future<void> _removeFriend() async {
+    if (_connect != null) {
+      if (_removingFriend || !_connect!.canAct) return;
+      setState(() => _removingFriend = true);
+      try {
+        if (_connect!.legacyMode) {
+          final controller = _connect!;
+          if (!await controller.invalidate() ||
+              !mounted ||
+              !controller.scopeValid ||
+              !controller.legacyMode ||
+              controller.friendshipId == null) {
+            return;
+          }
+          final friendship = await _matchRepo.getFriendship(controller.target);
+          if (!mounted ||
+              !controller.scopeValid ||
+              !controller.legacyMode ||
+              friendship == null ||
+              friendship.usesConnect ||
+              !friendship.isDurableFriend ||
+              friendship.matchId != controller.friendshipId ||
+              friendship.connectionVersion == null) {
+            return;
+          }
+          final confirmed = await confirmRemoveFriend(
+            context,
+            _profile?.user.fullName ??
+                _publicProfile?.fullName ??
+                widget.userName ??
+                'this person',
+            connectionLabels: true,
+          );
+          if (!confirmed ||
+              !mounted ||
+              !controller.scopeValid ||
+              !controller.legacyMode ||
+              friendship.matchId != controller.friendshipId) {
+            return;
+          }
+          // The old endpoint verifies this exact friendship generation and
+          // refuses a pair that has since activated Connect.
+          await _matchRepo.removeFriend(friendship);
+          if (mounted && controller.scopeValid) await controller.invalidate();
+          return;
+        }
+        await showRemoveConnectionDialog(
+          context,
+          controller: _connect!,
+          name:
+              _profile?.user.fullName ??
+              _publicProfile?.fullName ??
+              widget.userName ??
+              'this person',
+        );
+      } catch (_) {
+        if (mounted) showRemoveFriendFailedNotice(context);
+        if (_connect?.scopeValid == true) await _connect!.invalidate();
+      } finally {
+        if (mounted) setState(() => _removingFriend = false);
+      }
+      return;
+    }
     final friendship = _friendship;
     if (_removingFriend || friendship == null) return;
     setState(() => _removingFriend = true);
@@ -456,8 +619,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       return;
     }
     final request = ++_profileRequest;
+    final connectScope = _connectRepo.scope;
     ++_friendshipRequest;
-    bool isCurrent() => mounted && request == _profileRequest;
+    bool isCurrent() =>
+        mounted &&
+        request == _profileRequest &&
+        connectScope == _connectRepo.scope;
     setState(() => _checkingFriendship = true);
     // Profil fetch'i 403 (`Profile unavailable`) dönerse iki yönlü blok vardır;
     // ben bloklamadıysam karşı taraf beni bloklamış demektir.
@@ -468,9 +635,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       final shouldCheckActive =
           (widget.checkinId != null && widget.checkinId!.isNotEmpty) ||
           (widget.venueId != null && widget.venueId!.isNotEmpty);
+      // A failed Moments eligibility lookup must not abort the relationship
+      // read. No live media is shown without a confirmed shared visit.
       final active = shouldCheckActive
-          ? await _venueRepo.getActiveCheckin()
+          ? await _venueRepo.getActiveCheckin().catchError((Object _) => null)
           : null;
+      if (!isCurrent()) return;
       if (resolvedVenueId == null || resolvedVenueId.isEmpty) {
         resolvedVenueId = active?.venueId;
       }
@@ -479,8 +649,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       if (checkinId != null && checkinId.isNotEmpty) {
         try {
           final profile = await _repo.getCheckinProfile(checkinId);
-          if (widget.interestNotice != null &&
-              widget.userId != profile.user.id) {
+          if (widget.userId != null && widget.userId != profile.user.id) {
             throw StateError('Check-in no longer identifies this requester');
           }
           // Prefer API check-in venue (DB UUID). Caller may pass Google [Venue.id] as venueId — do not use that for gating.
@@ -519,6 +688,11 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
                 _cachedActionStateFor(profile.user.id) ??
                 widget.actionStateHint;
             _profile = profile;
+            _observeConnect(
+              profile.socialRelationship,
+              profile.user.id,
+              blocked: blockedIds.contains(profile.user.id),
+            );
             _publicProfile = null;
             _resolvedVenueId = resolvedVenueId;
             _actionState = _mergeServerAndLocalActionState(
@@ -528,11 +702,14 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
             _isBlocked = blockedIds.contains(profile.user.id);
             _blockedByOther = false;
             _showPostsAndVibe = showPostsAndVibe;
+            _momentsLoadFailed = false;
             _loading = false;
           });
           unawaited(_loadUserStories());
-          _rememberActionState(profile.user.id, _actionState!);
-          await _syncPendingInterestedState(profile.user.id, _actionState!);
+          if (_connect == null) {
+            _rememberActionState(profile.user.id, _actionState!);
+            await _syncPendingInterestedState(profile.user.id, _actionState!);
+          }
           return;
         } catch (e) {
           // 403 → iki yönlü blok (karşı taraf beni bloklamış olabilir). Diğer
@@ -548,7 +725,12 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       var profileUnavailable = false;
       if (targetUserId != null && targetUserId.isNotEmpty) {
         try {
-          publicProfile = await _repo.getPublicUserProfile(targetUserId);
+          final result = await _repo.getPublicUserProfile(targetUserId);
+          if (result.id != targetUserId) {
+            profileUnavailable = true;
+            throw StateError('Profile no longer identifies this user');
+          }
+          publicProfile = result;
           resolvedVenueId =
               publicProfile.activeCheckin?.venueId ?? resolvedVenueId;
         } catch (e) {
@@ -562,11 +744,69 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
           debugPrint('⚠️ public profile fallback unavailable: $e');
         }
       }
+      if (!isCurrent()) return;
+      CheckinProfile? sharedVisitProfile;
+      var momentsLoadFailed = false;
+      final targetVisit = publicProfile?.activeCheckin;
+      // Chat/search links carry a user ID, not a check-in ID. Resolve the
+      // current visits rather than treating a missing route hint as no access.
+      if (!blockedByOther &&
+          targetVisit != null &&
+          targetVisit.id.isNotEmpty &&
+          targetVisit.venueId != null &&
+          targetVisit.venueId!.isNotEmpty &&
+          targetVisit.expiresAt?.isAfter(DateTime.now()) == true) {
+        try {
+          final viewerVisit = active ?? await _venueRepo.getActiveCheckin();
+          if (!isCurrent()) return;
+          if (viewerVisit != null &&
+              viewerVisit.isActive &&
+              viewerVisit.venueId == targetVisit.venueId) {
+            final candidate = await _repo.getCheckinProfile(targetVisit.id);
+            if (!isCurrent()) return;
+            if (candidate.user.id != targetUserId ||
+                candidate.checkin.id != targetVisit.id ||
+                candidate.checkin.venueId != viewerVisit.venueId) {
+              throw StateError(
+                'Current visit no longer identifies this profile',
+              );
+            }
+            if (viewerVisit.isActive &&
+                candidate.checkin.expiresAt.isAfter(DateTime.now())) {
+              sharedVisitProfile = candidate;
+            }
+          }
+        } catch (e) {
+          if (e is ApiException && e.statusCode == 403) {
+            blockedByOther = true;
+          } else {
+            // A failed read does not prove the viewer is at another venue.
+            momentsLoadFailed = true;
+          }
+          debugPrint('⚠️ current profile moments unavailable: $e');
+        }
+      }
       final blockedIds = await _repo.getBlockedUserIds();
       if (!isCurrent()) return;
       setState(() {
-        _profile = null;
+        _profile = blockedByOther || blockedIds.contains(targetUserId)
+            ? null
+            : sharedVisitProfile;
         _publicProfile = publicProfile;
+        if (publicProfile != null) {
+          final blocked = blockedByOther || blockedIds.contains(targetUserId);
+          _observeConnect(
+            _latestRelationship(publicProfile, _profile?.socialRelationship),
+            publicProfile.id,
+            blocked: blocked,
+          );
+        } else if (_connect != null) {
+          _connect!.observe(
+            blockedByOther || profileUnavailable
+                ? const SocialRelationshipRead.unavailable()
+                : const SocialRelationshipRead.invalid(),
+          );
+        }
         _resolvedVenueId = resolvedVenueId;
         _actionState = widget.isMatchedHint && !_ignoreMatchedHint
             ? ProfileActionState.matched
@@ -580,7 +820,8 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
         _isBlocked = targetUserId != null && blockedIds.contains(targetUserId);
         _blockedByOther = blockedByOther;
         _profileUnavailable = profileUnavailable;
-        _showPostsAndVibe = false;
+        _showPostsAndVibe = _profile != null;
+        _momentsLoadFailed = momentsLoadFailed;
         _loading = false;
       });
       unawaited(_loadUserStories());
@@ -592,6 +833,98 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
       if (isCurrent()) {
         await _refreshFriendship();
       }
+    }
+  }
+
+  // A request or checkout may have committed between the public profile
+  // and the subsequent same-venue read. Never replace a denial with a hint.
+  SocialRelationshipRead _latestRelationship(
+    PublicUserProfile profile,
+    SocialRelationshipRead? visit,
+  ) {
+    final first = profile.socialRelationship;
+    if (visit == null) return first;
+    if (visit.encoding == RelationshipEncoding.unavailable) return visit;
+    if (visit.encoding != RelationshipEncoding.v1 ||
+        visit.value?.targetUserId != profile.id) {
+      return first;
+    }
+    return switch (first.encoding) {
+      RelationshipEncoding.missing || RelationshipEncoding.legacy => visit,
+      RelationshipEncoding.v1 when visit.value!.isNewerThan(first.value!) =>
+        visit,
+      _ => first,
+    };
+  }
+
+  void _observeConnect(
+    SocialRelationshipRead read,
+    String target, {
+    bool blocked = false,
+  }) {
+    if (blocked) read = const SocialRelationshipRead.unavailable();
+    final missing =
+        read.encoding == RelationshipEncoding.missing ||
+        read.encoding == RelationshipEncoding.legacy;
+    final verifyVisit =
+        widget.verifyVisitOnOpen &&
+        target == widget.userId &&
+        (missing ||
+            read.value?.interest == InterestState.none ||
+            read.value?.interestReason == 'no_shared_visit');
+    if (_connect == null && missing && !verifyVisit) return;
+    if (_connect == null) {
+      _connect = ConnectProfileController(
+        target: target,
+        repository: _connectRepo,
+        initial: missing ? const SocialRelationshipRead.missing() : read,
+        notice: widget.socialNotice,
+        legacyNotice: widget.interestNotice,
+      );
+      if (verifyVisit) {
+        unawaited(_connect!.invalidate());
+      } else {
+        unawaited(_connect!.initialize());
+      }
+    } else if (missing && verifyVisit) {
+      unawaited(_connect!.invalidate());
+    } else {
+      _connect!.observe(read);
+    }
+  }
+
+  Future<void> _openConnectChat() async {
+    final controller = _connect;
+    if (controller == null || _openingChat || _isBlocked || _blockedByOther) {
+      return;
+    }
+    setState(() => _openingChat = true);
+    try {
+      // Revalidate early checkout/block before opening; B05 still owns sends.
+      if (!await controller.refresh() || !mounted || !controller.scopeValid) {
+        return;
+      }
+      final chatId = controller.chatId;
+      if (chatId == null || _isBlocked || _blockedByOther) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => MessageDetailPage(
+            chatId: chatId,
+            requireSocialAccess: true,
+            otherUserId: controller.target,
+            otherName:
+                _profile?.user.fullName ??
+                _publicProfile?.fullName ??
+                widget.userName ??
+                'User',
+            otherPhotoUrl: _previewAvatarUrl() ?? '',
+          ),
+        ),
+      );
+      if (mounted && controller.scopeValid) await controller.refresh();
+    } finally {
+      if (mounted) setState(() => _openingChat = false);
     }
   }
 
@@ -739,6 +1072,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   }
 
   Future<void> _undoAction() async {
+    if (_connect != null) return;
     if (_undoing) {
       // Cancelling a queued choice only cancels that local intent.
       if (_afterUndo != null) setState(() => _afterUndo = null);
@@ -881,6 +1215,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   }
 
   Future<void> _handleAction(String action) async {
+    if (_connect != null) return;
     if (_isBlocked || _blockedByOther || _interestUnavailable || _accepting) {
       return;
     }
@@ -1184,7 +1519,8 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     );
   }
 
-  bool get _isMatchedActionState => _actionState == ProfileActionState.matched;
+  bool get _isMatchedActionState =>
+      _connect == null && _actionState == ProfileActionState.matched;
 
   List<CheckinVisitedPlace> get _visitedPlaces =>
       _profile?.visitedPlaces ?? _publicProfile?.visitedPlaces ?? const [];
@@ -1248,7 +1584,13 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     await showUserActionsSheet(
       context,
       isBlocked: _isBlocked,
-      onRemoveFriend: _friendship != null && !_isBlocked && !_blockedByOther
+      removeLabel: _connect != null ? 'Remove connection' : 'Remove friend',
+      onRemoveFriend:
+          (_connect != null
+                  ? _connect!.canAct && _connect!.friendshipId != null
+                  : _friendship != null) &&
+              !_isBlocked &&
+              !_blockedByOther
           ? () => unawaited(_removeFriend())
           : null,
       onReport: () => unawaited(_openReportSheet()),
@@ -1438,7 +1780,23 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
             ],
           ],
         ),
-      if (_isMatchedActionState) ...[
+      if (_connect != null) ...[
+        if (!_isBlocked && !_blockedByOther) ...[
+          const SizedBox(height: 18),
+          ConnectProfileActions(
+            controller: _connect!,
+            personName:
+                _profile?.user.fullName ??
+                _publicProfile?.fullName ??
+                widget.userName ??
+                'this person',
+            onMessage: _openConnectChat,
+            openingChat: _openingChat,
+            onLegacyRemove: _removeFriend,
+            removing: _removingFriend,
+          ),
+        ],
+      ] else if (_isMatchedActionState) ...[
         const SizedBox(height: 18),
         _buildMatchedMessageButton(),
       ] else if (_actionState != null) ...[
@@ -1661,6 +2019,8 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
                 ),
               ),
             ),
+            if (_connect != null && !_isBlocked && !_blockedByOther)
+              VisitInterestPanel(controller: _connect!),
           ],
         ),
       ),
@@ -1926,6 +2286,7 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
   /// Public sosyal istatistikler: arkadaş (match) ve takip edilen venue sayısı.
   /// Sadece rakam gösterilir — başkasının listesine gidilmez.
   Widget _buildPreviewStats(Color onSurface, Color subColor) {
+    final controller = _connect;
     final friendCount =
         _profile?.user.friendCount ?? _publicProfile?.friendCount;
     final followedVenueCount =
@@ -1958,7 +2319,16 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        stat(friendCount ?? 0, 'Friends'),
+        if (controller == null)
+          stat(friendCount ?? 0, 'Friends')
+        else
+          ListenableBuilder(
+            listenable: controller,
+            builder: (_, _) => stat(
+              controller.targetFriendCount ?? friendCount ?? 0,
+              'Friends',
+            ),
+          ),
         const SizedBox(width: 56),
         stat(followedVenueCount ?? 0, 'Venues'),
       ],
@@ -2148,6 +2518,22 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
               },
             ),
           ),
+        ),
+      );
+    }
+
+    if (_momentsLoadFailed) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 18),
+        child: Column(
+          children: [
+            Text(
+              'Couldn’t load moments. Please try again.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: subColor),
+            ),
+            TextButton(onPressed: _loadProfile, child: const Text('Retry')),
+          ],
         ),
       );
     }
@@ -2495,7 +2881,9 @@ class _ProfilePreviewPageState extends State<ProfilePreviewPage>
             ),
             const SizedBox(height: 4),
             Text(
-              'Moments will appear here when you are at the same venue.',
+              _showPostsAndVibe
+                  ? 'No moments have been shared at this venue yet.'
+                  : 'Moments will appear here when you are at the same venue.',
               textAlign: TextAlign.center,
               style: TextStyle(color: subColor, fontSize: 13.5),
             ),

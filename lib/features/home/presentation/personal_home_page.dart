@@ -1,4 +1,6 @@
 import 'dart:async';
+import '../../../core/storage/secure_storage.dart';
+import '../../auth/data/auth_repository.dart';
 import 'package:kmstry_frontend/features/stories/data/story_upload_coordinator.dart';
 import 'dart:io';
 import 'package:kmstry_frontend/features/stories/data/story_visibility.dart';
@@ -49,6 +51,7 @@ class PersonalHomePage extends StatefulWidget {
     this.storyRepository,
     this.eventRepository,
     this.venueContextRepository,
+    this.venueRepository,
     this.isActive = true,
   });
 
@@ -56,16 +59,19 @@ class PersonalHomePage extends StatefulWidget {
   final StoryRepository? storyRepository;
   final VenueEventRepository? eventRepository;
   final VenueContextRepository? venueContextRepository;
+  final VenueRepository? venueRepository;
   final bool isActive;
 
   @override
   State<PersonalHomePage> createState() => _PersonalHomePageState();
 }
 
-class _PersonalHomePageState extends State<PersonalHomePage> {
+class _PersonalHomePageState extends State<PersonalHomePage>
+    with WidgetsBindingObserver {
   late final VenueCheckinRepository _checkinRepo =
       widget.checkinRepository ?? VenueCheckinRepository();
-  final VenueRepository _venueRepo = VenueRepository();
+  late final VenueRepository _venueRepo =
+      widget.venueRepository ?? VenueRepository();
   late final StoryRepository _storyRepo =
       widget.storyRepository ?? StoryRepository();
   late final VenueEventRepository _eventRepo =
@@ -90,6 +96,7 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
   int _followedEventRequest = 0;
   int _discoverEventRequest = 0;
   int _checkinLoadRequest = 0;
+  int _trendingLoadRequest = 0;
   List<TodayEvent> _events = const [];
   List<Venue> _trendingVenues = const [];
   List<TodayEvent> _discoverEvents = const [];
@@ -111,6 +118,7 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadAll();
     // Story herhangi bir yerden (home, profil, venue detay) paylaşılınca/silinince
     // kendi story listesini + home story'lerini tazele. Böylece "paylaştım ama
@@ -123,6 +131,11 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
     ActiveCheckinService.changes.addListener(_onActiveCheckinChanged);
     VenueEventRepository.calendarChanges.addListener(_onCalendarChanged);
     VenueContextRepository.followChanges.addListener(_onVenueFollowChanged);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_loadHomeStories());
   }
 
   @override
@@ -140,10 +153,24 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
 
   void _onActiveCheckinChanged() {
     if (!mounted) return;
-    _refreshActiveCheckin();
+    // Invalidate any older occupancy response before starting the next read.
+    _trendingLoadRequest++;
+    final cleared = !ActiveCheckinService().hasActiveCheckin;
+    if (cleared) {
+      // Checkout already succeeded. A slow/failed follow-up read must not keep
+      // the old visit banner or story-upload access visible behind the route.
+      setState(() {
+        _activeCheckin = null;
+        _activeVenue = null;
+        _loading = false;
+      });
+      unawaited(_loadTrendingVenues());
+      unawaited(_loadDiscoverEvents());
+    }
+    unawaited(_refreshActiveCheckin(refreshDiscovery: !cleared));
   }
 
-  Future<void> _refreshActiveCheckin() async {
+  Future<void> _refreshActiveCheckin({bool refreshDiscovery = true}) async {
     final request = ++_checkinLoadRequest;
     try {
       final active = await _checkinRepo.getActiveCheckin();
@@ -158,8 +185,10 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
       });
       if (active != null) await _loadActiveVenue(active, request);
       if (!mounted || request != _checkinLoadRequest) return;
-      _loadTrendingVenues();
-      _loadDiscoverEvents();
+      if (refreshDiscovery) {
+        unawaited(_loadTrendingVenues());
+        unawaited(_loadDiscoverEvents());
+      }
     } catch (_) {
       // Transient network errors must not incorrectly lock an active story.
       if (mounted && request == _checkinLoadRequest) {
@@ -273,6 +302,7 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     StoryRepository.changes.removeListener(_onStoryChanged);
     PendingPublicMediaService.instance.changes.removeListener(
       _onPendingMediaChanged,
@@ -359,21 +389,28 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
   }
 
   Future<void> _loadTrendingVenues() async {
+    final request = ++_trendingLoadRequest;
+    final session = PendingPublicMediaService.instance.sessionGeneration;
+    bool isCurrent() =>
+        mounted &&
+        request == _trendingLoadRequest &&
+        PendingPublicMediaService.instance.isCurrentSession(session);
     try {
       final anchor = _activeVenue;
       Position? position;
       if (anchor == null && await _locationPermissionService.isGranted()) {
         position = await Geolocator.getLastKnownPosition();
       }
+      if (!isCurrent()) return;
       final venues = await _venueRepo.getTrendingVenues(
         latitude: anchor?.latitude ?? position?.latitude,
         longitude: anchor?.longitude ?? position?.longitude,
         limit: 10,
       );
-      if (!mounted) return;
+      if (!isCurrent()) return;
       setState(() => _trendingVenues = venues);
     } catch (_) {
-      if (mounted) setState(() => _trendingVenues = const []);
+      if (isCurrent()) setState(() => _trendingVenues = const []);
     }
   }
 
@@ -599,10 +636,31 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
   Future<void> _openStories(int index) async {
     if (index < 0 || index >= _stories.length) return;
     final group = _stories[index];
+    // Revalidate Home access before opening previously cached personal media.
+    final scope = (
+      SecureStorage.sessionRevision,
+      AuthRepository.contextRevision,
+    );
+    if (group.venueLabel == null && !await _loadHomeStories()) {
+      if (mounted &&
+          scope ==
+              (SecureStorage.sessionRevision, AuthRepository.contextRevision)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not refresh stories. Please try again.'),
+          ),
+        );
+      }
+      return;
+    }
     // Seçilen grubun ilk izlenmemiş story'sinden başla (baştan değil).
     // Tek kaynak: StoryViewedCache (viewer her izlenen story'i oraya yazar).
     final viewed = await StoryViewedCache.loadAll();
-    if (!mounted) return;
+    if (!mounted ||
+        scope !=
+            (SecureStorage.sessionRevision, AuthRepository.contextRevision)) {
+      return;
+    }
     final currentIndex = _stories.indexWhere((g) => g.user.id == group.user.id);
     if (currentIndex < 0) return;
     final firstUnseen = _stories[currentIndex].stories.indexWhere(
@@ -613,6 +671,8 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
       MaterialPageRoute(
         builder: (_) => StoryViewerPage(
           groups: _stories,
+          homeFeed: true,
+          repository: _storyRepo,
           initialGroupIndex: currentIndex,
           initialStoryIndex: firstUnseen == -1 ? 0 : firstUnseen,
         ),
@@ -627,18 +687,22 @@ class _PersonalHomePageState extends State<PersonalHomePage> {
     }
   }
 
-  Future<void> _loadHomeStories() async {
+  Future<bool> _loadHomeStories() async {
     final request = ++_storyLoadRequest;
     final session = PendingPublicMediaService.instance.sessionGeneration;
-    if (_useDummyData) return; // keep the dummy list intact
+    final contextRevision = AuthRepository.contextRevision;
+    if (_useDummyData) return true; // keep the dummy list intact
     try {
       final stories = await _storyRepo.getHomeStories();
       if (mounted &&
           request == _storyLoadRequest &&
+          contextRevision == AuthRepository.contextRevision &&
           PendingPublicMediaService.instance.isCurrentSession(session)) {
         setState(() => _stories = stories);
+        return true;
       }
     } catch (_) {}
+    return false;
   }
 
   // ── "Your story" balonu ─────────────────────────────────────────────────

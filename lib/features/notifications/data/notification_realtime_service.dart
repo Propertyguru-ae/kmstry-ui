@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 
 import 'package:kmstry_frontend/core/storage/secure_storage.dart';
 import 'package:kmstry_frontend/features/chat/data/chat_realtime_service.dart';
+import 'social_notification.dart';
 
 class NotificationRealtimeEnvelope {
   final String event;
@@ -11,6 +12,15 @@ class NotificationRealtimeEnvelope {
   bool get isConnectionNotice {
     final item = payload['notification'];
     return (item is Map ? item['type'] : payload['type']) == 'match_created';
+  }
+
+  bool get requiresSourceRefresh {
+    final item = payload['notification'];
+    final type = item is Map ? item['type'] : payload['type'];
+    return isConnectionNotice ||
+        type == 'liked_you' ||
+        type == 'interested' ||
+        socialNotificationKinds.contains(type);
   }
 
   const NotificationRealtimeEnvelope({
@@ -90,6 +100,7 @@ class NotificationRealtimeService {
   bool _isNotificationEvent(String event) {
     return event == 'notification.created' ||
         event == 'friendship.changed' ||
+        event == 'social.relationship.changed' ||
         event == 'notification.invalidated' ||
         event == 'notification.updated' ||
         event == 'notification.read' ||
