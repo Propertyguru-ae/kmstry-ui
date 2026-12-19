@@ -16,7 +16,14 @@ class VenueClusterNode {
     required this.containsSelected,
   });
 
-  bool get isCluster => venues.length > 6;
+  bool get isCluster => count >= 2;
+  bool get sharesCoordinates =>
+      isCluster &&
+      venues.every(
+        (v) =>
+            v.latitude == primaryVenue.latitude &&
+            v.longitude == primaryVenue.longitude,
+      );
   int get count => venues.length;
   Venue get primaryVenue => venues.first;
 }
