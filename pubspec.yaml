@@ -82,6 +82,7 @@ dependencies:
   phone_numbers_parser: 9.0.28
 
 dev_dependencies:
+  google_maps_flutter_platform_interface: ^2.15.0
   flutter_test:
     sdk: flutter
 

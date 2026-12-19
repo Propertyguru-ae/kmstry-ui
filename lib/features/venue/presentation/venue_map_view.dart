@@ -28,6 +28,7 @@ import 'venue_detail_page.dart';
 import 'venue_checkin_stats_row.dart';
 import 'venue_list_item.dart';
 import 'venue_map_layout.dart';
+import 'venue_photo_marker.dart';
 
 const _kKmstryBlue = Color(0xFF1A9FE8);
 const _kKmstryTeal = Color(0xFF1FD9A8);
@@ -47,6 +48,7 @@ const List<Color> _kGlowPalette = [
 ];
 
 class VenueMapView extends StatefulWidget {
+  final VenueRepository? repository;
   final bool hideSearch;
   final ValueChanged<bool>? onLocationAccessChanged;
   final ValueChanged<LatLng>? onLocationResolved;
@@ -58,12 +60,14 @@ class VenueMapView extends StatefulWidget {
   final bool loadingMoreVenues;
   final bool hasMoreVenues;
   final VoidCallback? onLoadMoreVenues;
-  final ValueChanged<String?>? onBrowseKeywordChanged;
+  final void Function({String? keyword, String? category, LatLng? center})?
+  onBrowseChanged;
   final String? selectedVenueId;
   final ValueChanged<Venue>? onVenueTap;
 
   const VenueMapView({
     super.key,
+    this.repository,
     this.hideSearch = false,
     this.onLocationAccessChanged,
     this.onLocationResolved,
@@ -75,7 +79,7 @@ class VenueMapView extends StatefulWidget {
     this.loadingMoreVenues = false,
     this.hasMoreVenues = false,
     this.onLoadMoreVenues,
-    this.onBrowseKeywordChanged,
+    this.onBrowseChanged,
     this.selectedVenueId,
     this.onVenueTap,
   });
@@ -88,7 +92,8 @@ class _VenueMapViewState extends State<VenueMapView> {
   final LocationPermissionService _locationPermissionService =
       LocationPermissionService();
   final VenueClusterService _clusterService = const VenueClusterService();
-  final VenueRepository _venueRepository = VenueRepository();
+  late final VenueRepository _venueRepository =
+      widget.repository ?? VenueRepository();
   final VenueContextRepository _venueContextRepository =
       VenueContextRepository();
   final VenueCheckinRepository _checkinRepository = VenueCheckinRepository();
@@ -104,6 +109,7 @@ class _VenueMapViewState extends State<VenueMapView> {
   LatLng? _currentLocation;
   GoogleMapController? _mapController;
   CameraPosition? _latestCameraPosition;
+  LatLng? _pendingCategoryCenter;
   bool _loading = true;
   bool _locationPermissionDenied = false;
   Set<Marker> _markers = const {};
@@ -137,15 +143,12 @@ class _VenueMapViewState extends State<VenueMapView> {
   int _searchRequestToken = 0;
   bool _showSearchResults = false;
   final Map<String, VenueCheckinStats> _liveStatsByVenueKey = {};
-  final List<bool Function(Venue)> _clusterInputFilters = [
-    _isRelevantSocialVenue,
-  ];
 
   static const Set<String> _includedVenueTypes = {
     'restaurant',
     'cafe',
     'bar',
-    'nightclub',
+    'club',
     'lounge',
   };
 
@@ -288,22 +291,6 @@ class _VenueMapViewState extends State<VenueMapView> {
     _recomputeClusters(force: true);
   }
 
-  void _clearAllFilters() {
-    setState(() {
-      _selectedCategories.clear();
-      _selectedPartnerships.clear();
-      _selectedCuisineKeyword = null;
-      _selectedCuisineLabel = null;
-      _busyNowOnly = false;
-      _openNowOnly = false;
-      _selectedRatings.clear();
-      _selectedDistances.clear();
-      _searchController.clear();
-    });
-    widget.onBrowseKeywordChanged?.call(null);
-    _recomputeClusters(force: true);
-  }
-
   // ── Kategori chip satırı ───────────────────────────────────────────────────
   Widget _buildFilterChipsRow() {
     return SizedBox(
@@ -319,7 +306,7 @@ class _VenueMapViewState extends State<VenueMapView> {
               label: 'Clear',
               selected: false,
               accent: _kKmstryPink,
-              onTap: _clearAllFilters,
+              onTap: _clearSearchAndFilters,
             ),
           _FilterChip(
             icon: Icons.local_fire_department_rounded,
@@ -349,66 +336,55 @@ class _VenueMapViewState extends State<VenueMapView> {
     );
   }
 
-  void _openBusyResults() {
-    setState(() {
-      _selectedCategories.clear();
-      _selectedCuisineKeyword = null;
-      _selectedCuisineLabel = null;
-      _busyNowOnly = true;
-      _showResultsSheet = true;
-      _showSearchResults = false;
-      _searchController.text = 'Busy now';
-      _searchController.selection = TextSelection.collapsed(
-        offset: _searchController.text.length,
-      );
-    });
-    widget.onBrowseKeywordChanged?.call(null);
-    _onFiltersChanged();
-  }
+  void _openBusyResults() => _openBrowse('Busy now', busy: true);
 
-  void _openCategoryResults(String categoryKey) {
-    final label = _categoryLabelForKey(categoryKey);
-    setState(() {
-      _busyNowOnly = false;
-      _selectedCuisineKeyword = null;
-      _selectedCuisineLabel = null;
-      _selectedCategories
-        ..clear()
-        ..add(categoryKey);
-      _showResultsSheet = true;
-      _showSearchResults = false;
-      _searchController.text = label;
-      _searchController.selection = TextSelection.collapsed(
-        offset: _searchController.text.length,
-      );
-    });
-    widget.onBrowseKeywordChanged?.call(null);
-    _onFiltersChanged();
-  }
+  void _openCategoryResults(String key) =>
+      _openBrowse(_categoryLabelForKey(key), category: key);
 
-  void _openCuisineResults(String keyword, String label) {
-    _searchDebounce?.cancel();
+  void _openCuisineResults(String keyword, String label) =>
+      _openBrowse(label, keyword: keyword);
+
+  void _openBrowse(
+    String label, {
+    String? category,
+    String? keyword,
+    bool busy = false,
+    LatLng? center,
+  }) {
+    _cancelSearch();
+    _searchFocusNode.unfocus();
     setState(() {
-      _busyNowOnly = false;
+      _busyNowOnly = busy;
       _selectedCategories.clear();
+      if (category != null) _selectedCategories.add(category);
       _selectedCuisineKeyword = keyword;
-      _selectedCuisineLabel = label;
+      _selectedCuisineLabel = keyword == null ? null : label;
       _showResultsSheet = true;
       _showSearchResults = false;
-      _searchError = null;
-      _searchLoading = false;
-      _searchResults = const [];
-      _placeSuggestions = const [];
-      _categoryAreaSuggestions = const [];
+      _resetSuggestions();
       _selectedSearchVenue = null;
-      _searchController.text = label;
-      _searchController.selection = TextSelection.collapsed(
-        offset: _searchController.text.length,
+      _searchController.value = TextEditingValue(
+        text: label,
+        selection: TextSelection.collapsed(offset: label.length),
       );
     });
-    widget.onBrowseKeywordChanged?.call(keyword);
+    final target = center ?? _latestCameraPosition?.target ?? _currentLocation;
+    _pendingCategoryCenter = category == null ? null : target;
+    widget.onBrowseChanged?.call(
+      category: category,
+      keyword: keyword,
+      center: target,
+    );
     _notifySearchActivity();
     _recomputeClusters(force: true);
+    if (_resultsSheetController.isAttached &&
+        _resultsSheetController.size < _resultsSheetInitialSize) {
+      _resultsSheetController.animateTo(
+        math.min(_resultsSheetInitialSize, _resultsSheetMaxSize),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    }
   }
 
   void _closeResultsSheet() {
@@ -434,7 +410,7 @@ class _VenueMapViewState extends State<VenueMapView> {
   }
 
   void _clearSearchAndFilters() {
-    _searchDebounce?.cancel();
+    _cancelSearch();
     _searchController.clear();
     _searchFocusNode.unfocus();
     setState(() {
@@ -455,7 +431,7 @@ class _VenueMapViewState extends State<VenueMapView> {
       _showSearchResults = false;
       _showResultsSheet = true;
     });
-    widget.onBrowseKeywordChanged?.call(null);
+    widget.onBrowseChanged?.call();
     _notifySearchActivity();
     _recomputeClusters(force: true);
     if (_resultsSheetController.isAttached) {
@@ -624,14 +600,22 @@ class _VenueMapViewState extends State<VenueMapView> {
   }
 
   List<Venue> _filteredResultVenues() {
-    final source = widget.listVenues.isNotEmpty
+    // An empty filtered page cannot scroll to fetch the next page.
+    // Use the full marker pool for both filtered surfaces.
+    final source = _hasActiveFilters && widget.venues.isNotEmpty
+        ? widget.venues
+        : widget.listVenues.isNotEmpty
         ? widget.listVenues
         : widget.venues;
-    final items = source.where(_passesUserFilters).toList()
-      ..sort(
-        (a, b) =>
-            (a.distanceMeters ?? 999999).compareTo(b.distanceMeters ?? 999999),
-      );
+    final items =
+        (_hasActiveFilters
+              ? _filterClusterInputVenues(source)
+              : source.toList())
+          ..sort(
+            (a, b) => (a.distanceMeters ?? 999999).compareTo(
+              b.distanceMeters ?? 999999,
+            ),
+          );
     return items;
   }
 
@@ -1318,6 +1302,46 @@ class _VenueMapViewState extends State<VenueMapView> {
     }
     if (!mounted || token != _clusterJobToken) return;
 
+    // Only adjust the camera once for an explicit category selection. A
+    // small viewport can otherwise show no pins even with nearby results.
+    final center = _pendingCategoryCenter;
+    if (center != null &&
+        !widget.loadingVenues &&
+        clusteredInputVenues.isNotEmpty) {
+      _pendingCategoryCenter = null;
+      if (_selectedCategories.isNotEmpty &&
+          _latestCameraPosition?.target == center &&
+          !clusteredInputVenues.any(
+            (v) => bounds.contains(LatLng(v.latitude, v.longitude)),
+          )) {
+        final nearby = _filteredResultVenues().where(
+          (v) =>
+              v.distanceMeters != null &&
+              v.distanceMeters! > 0 &&
+              v.distanceMeters! <= 3000,
+        );
+        if (nearby.isNotEmpty) {
+          final v = nearby.first;
+          final fit = LatLngBounds(
+            southwest: LatLng(
+              math.min(center.latitude, v.latitude),
+              math.min(center.longitude, v.longitude),
+            ),
+            northeast: LatLng(
+              math.max(center.latitude, v.latitude),
+              math.max(center.longitude, v.longitude),
+            ),
+          );
+          try {
+            await map.animateCamera(CameraUpdate.newLatLngBounds(fit, 48));
+          } catch (_) {
+            // The platform view may be resizing or already disposed.
+          }
+          if (!mounted || token != _clusterJobToken) return;
+        }
+      }
+    }
+
     final viewportKey = _viewportKey(bounds, camera.zoom);
     final selectedKey =
         '${widget.selectedVenueId ?? ''}|${_selectedSearchVenue != null ? _venueIdentity(_selectedSearchVenue!) : ''}|${_pressedMarkerVenueKey ?? ''}';
@@ -1681,143 +1705,15 @@ class _VenueMapViewState extends State<VenueMapView> {
       // live and retained only in this screen's in-memory rendered-icon cache.
       final bytes = await _loadMarkerPhotoBytes(photoUrl, mediaReference);
       if (bytes == null || bytes.isEmpty) return null;
-      // Yüksek çözünürlük (4x) → kenarlar ve glow keskin, "pixel pixel" görünüm
-      // biter. Görüntü boyutu aynı (64pt) kalır, sadece daha çok piksel basılır.
-      const scale = 4.0;
-      // 72pt: glow'un yumuşak dış kenarına pay bırakır (64pt'te dış halo canvas
-      // kenarında kırpılıp sert bir daire oluşturuyordu).
-      const logicalSize = 72.0;
-      const physicalSize = logicalSize * scale;
-
-      final codec = await ui.instantiateImageCodec(
+      final png = await renderVenuePhotoMarker(
         bytes,
-        targetWidth: (52 * scale).toInt(),
-        targetHeight: (52 * scale).toInt(),
+        ringColor: ringColor,
+        glowColor: glowColor,
+        badgeColor: _kKmstryTeal,
+        heatWidth: _heatStrokeWidth(activeCount),
+        activeCount: activeCount,
       );
-      final frame = await codec.getNextFrame();
-
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      canvas.scale(scale, scale);
-
-      const center = Offset(logicalSize / 2, logicalSize / 2);
-      const outerR = 25.0;
-      const imageR = 22.5;
-
-      // Zemin gölgesi (derinlik) — hafif.
-      canvas.drawCircle(
-        center.translate(0, 2),
-        outerR,
-        Paint()
-          ..color = Colors.black.withValues(alpha: 0.22)
-          ..maskFilter = const ui.MaskFilter.blur(ui.BlurStyle.normal, 3.5),
-      );
-
-      // Logo-renkli glow (halo): iki katman → mekanlar haritada belirgin parlar.
-      // 1) Geniş, yumuşak dış halo (uzaktan fark edilsin).
-      canvas.drawCircle(
-        center,
-        outerR + 3,
-        Paint()
-          ..color = glowColor.withValues(alpha: 0.42)
-          ..maskFilter = const ui.MaskFilter.blur(ui.BlurStyle.normal, 10),
-      );
-      // 2) Sıkı iç glow (halkayı canlı renge boğar) — biraz yumuşatıldı.
-      canvas.drawCircle(
-        center,
-        outerR + 1,
-        Paint()
-          ..color = glowColor.withValues(alpha: 0.72)
-          ..maskFilter = const ui.MaskFilter.blur(ui.BlurStyle.normal, 5),
-      );
-
-      // Çerçeve zemini (koyu).
-      canvas.drawCircle(
-        center,
-        outerR,
-        Paint()..color = const Color(0xFF0F172A),
-      );
-
-      // Renkli parlak halka kenarı — glow'u nete bağlar, sınırı belirginleştirir.
-      canvas.drawCircle(
-        center,
-        outerR - 0.75,
-        Paint()
-          ..color = glowColor.withValues(alpha: 0.85)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.8,
-      );
-
-      // Fotoğraf.
-      final clipPath = Path()
-        ..addOval(Rect.fromCircle(center: center, radius: imageR));
-      canvas.save();
-      canvas.clipPath(clipPath);
-      paintImage(
-        canvas: canvas,
-        rect: Rect.fromCircle(center: center, radius: imageR),
-        image: frame.image,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.high,
-      );
-      canvas.restore();
-
-      // İnce beyaz iç kenar — fotoğrafı çerçeveden ayırır, daha temiz durur.
-      canvas.drawCircle(
-        center,
-        imageR,
-        Paint()
-          ..color = Colors.white.withValues(alpha: 0.9)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.5,
-      );
-
-      // Aktivite ring'i (heat) — check-in yoğunluğuna göre.
-      if ((ringColor.a * 255.0).round() > 0) {
-        canvas.drawCircle(
-          center,
-          outerR,
-          Paint()
-            ..color = ringColor
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = _heatStrokeWidth(activeCount),
-        );
-      }
-
-      // Canlı check-in rozeti (sağ üst) — mekanda şu an kaç kişi var.
-      if (activeCount != null && activeCount > 0) {
-        final badgeCenter = center.translate(17, -17);
-        const badgeR = 9.0;
-        canvas.drawCircle(
-          badgeCenter,
-          badgeR + 1.6,
-          Paint()..color = const Color(0xFF06091A),
-        );
-        canvas.drawCircle(badgeCenter, badgeR, Paint()..color = _kKmstryTeal);
-        final label = activeCount > 99 ? '99+' : '$activeCount';
-        final tp = TextPainter(
-          text: TextSpan(
-            text: label,
-            style: const TextStyle(
-              color: Color(0xFF06121A),
-              fontSize: 10,
-              fontWeight: FontWeight.w800,
-              height: 1,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        tp.paint(canvas, badgeCenter - Offset(tp.width / 2, tp.height / 2));
-      }
-
-      final image = await recorder.endRecording().toImage(
-        physicalSize.toInt(),
-        physicalSize.toInt(),
-      );
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      final pngBytes = byteData?.buffer.asUint8List();
-      if (pngBytes == null || pngBytes.isEmpty) return null;
-      return BitmapDescriptor.bytes(pngBytes, imagePixelRatio: scale);
+      return BitmapDescriptor.bytes(png, imagePixelRatio: venueMarkerScale);
     } catch (_) {
       return null;
     }
@@ -2069,10 +1965,14 @@ class _VenueMapViewState extends State<VenueMapView> {
   }
 
   List<Venue> _filterClusterInputVenues(List<Venue> venues) {
-    if (venues.isEmpty) return const [];
+    // A venue can have several types, e.g. a restaurant with a rooftop bar.
     return venues
-        .where((v) => _clusterInputFilters.every((f) => f(v)))
-        .where(_passesUserFilters)
+        .where(
+          (venue) =>
+              (_selectedCategories.isNotEmpty ||
+                  _isRelevantSocialVenue(venue)) &&
+              _passesUserFilters(venue),
+        )
         .toList();
   }
 
@@ -2105,9 +2005,17 @@ class _VenueMapViewState extends State<VenueMapView> {
         .replaceAll(' ', '_');
     switch (normalized) {
       case 'night_club':
-        return 'nightclub';
+      case 'nightclub':
+        return 'club';
+      case 'coffee_shop':
+        return 'cafe';
       case 'pub':
       case 'brewpub':
+      case 'irish_pub':
+      case 'bar_and_grill':
+      case 'wine_bar':
+      case 'cocktail_bar':
+      case 'sports_bar':
         return 'bar';
       default:
         return normalized;
@@ -2122,245 +2030,188 @@ class _VenueMapViewState extends State<VenueMapView> {
     return _venueIdentity(venue) == selectedId;
   }
 
-  void _onSearchChanged(String value) {
+  void _cancelSearch() {
+    _pendingCategoryCenter = null;
     _searchDebounce?.cancel();
+    ++_searchRequestToken;
+  }
+
+  void _resetSuggestions() {
+    _searchResults = const [];
+    _placeSuggestions = const [];
+    _categoryAreaSuggestions = const [];
+    _searchLoading = false;
+    _searchError = null;
+  }
+
+  void _onSearchChanged(String value) {
+    _cancelSearch();
     final query = value.trim();
-    if (query.isEmpty) {
-      setState(() {
-        _selectedCategories.clear();
-        _selectedCuisineKeyword = null;
-        _selectedCuisineLabel = null;
-        _busyNowOnly = false;
-        _searchLoading = false;
-        _searchError = null;
-        _searchResults = const [];
-        _placeSuggestions = const [];
-        _categoryAreaSuggestions = const [];
-        _showSearchResults = _searchFocusNode.hasFocus;
-        _selectedSearchVenue = null;
-        _showResultsSheet = true;
-      });
-      widget.onBrowseKeywordChanged?.call(null);
-      _notifySearchActivity();
-      _recomputeClusters(force: true);
-      return;
-    }
-
-    final categoryKey = _categoryKeyForQuery(query);
-    if (categoryKey != null) {
-      setState(() {
-        _busyNowOnly = false;
-        _selectedCuisineKeyword = null;
-        _selectedCuisineLabel = null;
-        _selectedCategories
-          ..clear()
-          ..add(categoryKey);
-        _searchLoading = false;
-        _searchError = null;
-        _searchResults = const [];
-        _placeSuggestions = const [];
-        _categoryAreaSuggestions = const [];
-        _showSearchResults = false;
-        _selectedSearchVenue = null;
-        _showResultsSheet = true;
-      });
-      widget.onBrowseKeywordChanged?.call(null);
-      _notifySearchActivity();
-      _recomputeClusters(force: true);
-      return;
-    }
-
-    final cuisine = _cuisineForQuery(query);
-    if (cuisine != null) {
-      setState(() {
-        _busyNowOnly = false;
-        _selectedCategories.clear();
-        _selectedCuisineKeyword = cuisine.keyword;
-        _selectedCuisineLabel = cuisine.label;
-        _searchLoading = false;
-        _searchError = null;
-        _searchResults = const [];
-        _placeSuggestions = const [];
-        _categoryAreaSuggestions = const [];
-        _showSearchResults = false;
-        _selectedSearchVenue = null;
-        _showResultsSheet = true;
-      });
-      widget.onBrowseKeywordChanged?.call(cuisine.keyword);
-      _notifySearchActivity();
-      _recomputeClusters(force: true);
-      return;
-    }
-
     setState(() {
+      _resetSuggestions();
       _selectedCategories.clear();
       _selectedCuisineKeyword = null;
       _selectedCuisineLabel = null;
       _busyNowOnly = false;
-      _showResultsSheet = false;
+      _selectedSearchVenue = null;
+      _showResultsSheet = query.isEmpty;
+      _showSearchResults = query.isNotEmpty || _searchFocusNode.hasFocus;
+      _searchLoading = query.isNotEmpty;
     });
-    widget.onBrowseKeywordChanged?.call(null);
-
+    _notifySearchActivity();
+    if (query.isEmpty) {
+      widget.onBrowseChanged?.call();
+      _recomputeClusters(force: true);
+      return;
+    }
+    // Keep offering completions while typing e.g. "Cafe Sloane".
     _searchDebounce = Timer(const Duration(milliseconds: 300), () {
       _performSearch(query);
     });
   }
 
+  void _submitSearch(String value) {
+    final key = _categoryKeyForQuery(value);
+    if (key != null) return _openCategoryResults(key);
+    final cuisine = _cuisineForQuery(value);
+    if (cuisine != null) {
+      return _openCuisineResults(cuisine.keyword, cuisine.label);
+    }
+    if (_searchDebounce?.isActive == true) {
+      _cancelSearch();
+      _performSearch(value.trim());
+    }
+  }
+
   Future<void> _performSearch(String query) async {
-    final location = _currentLocation;
-    if (location == null) return;
+    final location = _latestCameraPosition?.target ?? _currentLocation;
+    if (location == null || query.isEmpty) return;
     final token = ++_searchRequestToken;
+    final language = Localizations.localeOf(context).languageCode;
+    final area = _categoryAreaQueryForSearch(query);
+    final placeQuery = area?.areaQuery ?? query;
     setState(() {
+      _resetSuggestions();
       _searchLoading = true;
-      _searchError = null;
       _showSearchResults = true;
     });
     _notifySearchActivity();
+    bool current() => mounted && token == _searchRequestToken;
+    bool failed = false;
 
-    try {
-      final categoryAreaQuery = _categoryAreaQueryForSearch(query);
-      final placeQuery = categoryAreaQuery?.areaQuery ?? query;
-      final futures = await Future.wait([
-        _venueRepository.searchVenues(
+    Future<void> venues() async {
+      try {
+        final hits = await _venueRepository.searchVenues(
           query: query,
           latitude: location.latitude,
           longitude: location.longitude,
-        ),
-        _fetchPlaceSuggestions(query: placeQuery, location: location),
-      ]);
-
-      if (!mounted || token != _searchRequestToken) return;
-      final venueResults = futures[0] as List<Venue>;
-      final placeResults = futures[1] as List<_PlaceSuggestion>;
-
-      setState(() {
-        _searchResults = _enrichSearchResultsWithNearbyVenues(venueResults);
-        _placeSuggestions = placeResults;
-        _categoryAreaSuggestions = categoryAreaQuery == null
-            ? const []
-            : placeResults
-                  .take(4)
-                  .map(
-                    (place) => _CategoryAreaSuggestion(
-                      categoryKey: categoryAreaQuery.categoryKey,
-                      categoryLabel: categoryAreaQuery.categoryLabel,
-                      place: place,
-                    ),
-                  )
-                  .toList();
-        _searchLoading = false;
-      });
-      _notifySearchActivity();
-    } catch (_) {
-      if (!mounted || token != _searchRequestToken) return;
-      setState(() {
-        _searchResults = const [];
-        _placeSuggestions = const [];
-        _categoryAreaSuggestions = const [];
-        _searchLoading = false;
-        _searchError = 'Search failed. Please try again.';
-      });
-      _notifySearchActivity();
+        );
+        if (!current()) return;
+        setState(
+          () => _searchResults = _enrichSearchResultsWithNearbyVenues(hits),
+        );
+      } catch (_) {
+        failed = true;
+      }
     }
-  }
 
-  Future<List<_PlaceSuggestion>> _fetchPlaceSuggestions({
-    required String query,
-    required LatLng location,
-  }) async {
-    try {
-      final predictions = await _venueRepository.searchPlaceSuggestions(
-        input: query,
-        language: 'tr',
-      );
-      return predictions
-          .take(4)
-          .map(
-            (p) => _PlaceSuggestion(
-              placeId: p.placeId,
-              mainText: p.mainText,
-              secondaryText: p.secondaryText,
-            ),
-          )
-          .where((s) => s.placeId.isNotEmpty)
-          .toList();
-    } catch (_) {
-      return const [];
+    Future<void> suggestions() async {
+      if (placeQuery.runes.length < 2) return;
+      try {
+        final hits = await _venueRepository.searchPlaceSuggestions(
+          input: placeQuery,
+          language: language,
+          latitude: location.latitude,
+          longitude: location.longitude,
+        );
+        if (!current()) return;
+        final places = hits
+            .where((p) => p.placeId.isNotEmpty)
+            .take(4)
+            .map(
+              (p) => _PlaceSuggestion(
+                placeId: p.placeId,
+                mainText: p.mainText,
+                secondaryText: p.secondaryText,
+              ),
+            )
+            .toList();
+        setState(() {
+          _placeSuggestions = places;
+          if (area != null) {
+            _categoryAreaSuggestions = places
+                .map(
+                  (place) => _CategoryAreaSuggestion(
+                    categoryKey: area.categoryKey,
+                    categoryLabel: area.categoryLabel,
+                    place: place,
+                  ),
+                )
+                .toList();
+          }
+        });
+      } catch (_) {
+        failed = true;
+      }
     }
-  }
 
-  Future<void> _onPlaceSuggestionTap(_PlaceSuggestion suggestion) async {
-    _searchDebounce?.cancel();
-    _searchFocusNode.unfocus();
+    // Publish each result independently. Only the spinner waits for both.
+    await Future.wait([venues(), suggestions()]);
+    if (!current()) return;
     setState(() {
-      _showSearchResults = false;
-      _searchController.text = suggestion.mainText;
+      _searchLoading = false;
+      if (failed && _searchResults.isEmpty && _placeSuggestions.isEmpty) {
+        _searchError = 'Search failed. Please try again.';
+      }
     });
     _notifySearchActivity();
+  }
 
+  Future<void> _onPlaceSuggestionTap(_PlaceSuggestion suggestion) =>
+      _selectArea(suggestion);
+
+  Future<void> _onCategoryAreaSuggestionTap(
+    _CategoryAreaSuggestion suggestion,
+  ) => _selectArea(suggestion.place, category: suggestion.categoryKey);
+
+  Future<void> _selectArea(
+    _PlaceSuggestion suggestion, {
+    String? category,
+  }) async {
+    _cancelSearch();
+    final token = _searchRequestToken;
+    _searchFocusNode.unfocus();
+    setState(() => _searchLoading = true);
     try {
       final location = await _venueRepository.getPlaceGeometry(
         suggestion.placeId,
       );
+      if (!mounted || token != _searchRequestToken) return;
       final target = LatLng(location.latitude, location.longitude);
-
+      final label = category == null
+          ? suggestion.mainText
+          : '${_categoryLabelForKey(category)} near ${suggestion.mainText}';
+      _openBrowse(label, category: category, center: target);
       await _mapController?.animateCamera(
         CameraUpdate.newCameraPosition(
           CameraPosition(target: target, zoom: 15),
         ),
       );
-      if (!mounted) return;
-      widget.onLocationResolved?.call(target);
-    } catch (_) {}
-  }
-
-  Future<void> _onCategoryAreaSuggestionTap(
-    _CategoryAreaSuggestion suggestion,
-  ) async {
-    _searchDebounce?.cancel();
-    _searchFocusNode.unfocus();
-    final searchText =
-        '${suggestion.categoryLabel} near ${suggestion.place.mainText}';
-    setState(() {
-      _busyNowOnly = false;
-      _selectedCategories
-        ..clear()
-        ..add(suggestion.categoryKey);
-      _showSearchResults = false;
-      _searchError = null;
-      _searchLoading = false;
-      _searchResults = const [];
-      _placeSuggestions = const [];
-      _categoryAreaSuggestions = const [];
-      _showResultsSheet = true;
-      _searchController.text = searchText;
-      _searchController.selection = TextSelection.collapsed(
-        offset: searchText.length,
+    } catch (_) {
+      if (!mounted || token != _searchRequestToken) return;
+      setState(() => _searchLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not load this area. Try again.')),
       );
-    });
-    _notifySearchActivity();
-    _recomputeClusters(force: true);
-
-    try {
-      final location = await _venueRepository.getPlaceGeometry(
-        suggestion.place.placeId,
-      );
-      final target = LatLng(location.latitude, location.longitude);
-      await _mapController?.animateCamera(
-        CameraUpdate.newCameraPosition(
-          CameraPosition(target: target, zoom: 15),
-        ),
-      );
-      if (!mounted) return;
-      widget.onLocationResolved?.call(target);
-    } catch (_) {}
+    }
   }
 
   Future<void> _onSearchResultTap(Venue venue) async {
-    _searchDebounce?.cancel();
+    _cancelSearch();
     _searchFocusNode.unfocus();
     setState(() {
       _selectedSearchVenue = venue;
+      _searchLoading = false;
       _showSearchResults = false;
       _searchError = null;
       _searchController.text = venue.name;
@@ -2751,13 +2602,13 @@ class _VenueMapViewState extends State<VenueMapView> {
         _searchError == null) {
       return;
     }
+    _cancelSearch();
     _searchFocusNode.unfocus();
     setState(() {
       _showSearchResults = false;
-      _searchResults = const [];
-      _searchError = null;
-      _searchLoading = false;
+      _resetSuggestions();
     });
+    if (!_hasActiveFilters) widget.onBrowseChanged?.call();
     _notifySearchActivity();
   }
 
@@ -2807,6 +2658,7 @@ class _VenueMapViewState extends State<VenueMapView> {
               controller: _searchController,
               focusNode: _searchFocusNode,
               onChanged: _onSearchChanged,
+              onSubmitted: _submitSearch,
               textInputAction: TextInputAction.search,
               style: TextStyle(color: textColor),
               decoration: InputDecoration(
@@ -2831,8 +2683,8 @@ class _VenueMapViewState extends State<VenueMapView> {
               height: 16,
               width: 16,
               child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          else if (_searchController.text.trim().isNotEmpty)
+            ),
+          if (_searchController.text.trim().isNotEmpty)
             InkWell(
               borderRadius: BorderRadius.circular(12),
               onTap: _clearSearchAndFilters,
@@ -2883,7 +2735,14 @@ class _VenueMapViewState extends State<VenueMapView> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final colors = theme.colorScheme;
-    if (_searchLoading) {
+    final query = _searchController.text;
+    final category = _categoryKeyForQuery(query);
+    final cuisine = _cuisineForQuery(query);
+    final hasShortcut = category != null || cuisine != null;
+    if (_searchLoading &&
+        !hasShortcut &&
+        _searchResults.isEmpty &&
+        _placeSuggestions.isEmpty) {
       return Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
@@ -2905,7 +2764,7 @@ class _VenueMapViewState extends State<VenueMapView> {
         ),
       );
     }
-    if (_searchError != null) {
+    if (_searchError != null && !hasShortcut) {
       return Padding(
         padding: const EdgeInsets.all(16),
         child: Text(
@@ -2914,7 +2773,8 @@ class _VenueMapViewState extends State<VenueMapView> {
         ),
       );
     }
-    if (_searchResults.isEmpty &&
+    if (!hasShortcut &&
+        _searchResults.isEmpty &&
         _placeSuggestions.isEmpty &&
         _categoryAreaSuggestions.isEmpty) {
       return Padding(
@@ -2929,6 +2789,18 @@ class _VenueMapViewState extends State<VenueMapView> {
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 10),
       shrinkWrap: true,
       children: [
+        if (hasShortcut)
+          ListTile(
+            leading: Icon(
+              category == null
+                  ? Icons.restaurant
+                  : _categoryIconForKey(category),
+            ),
+            title: Text(
+              '${category == null ? cuisine!.label : _categoryLabelForKey(category)} nearby',
+            ),
+            onTap: () => _submitSearch(query),
+          ),
         if (_categoryAreaSuggestions.isNotEmpty) ...[
           ..._categoryAreaSuggestions.map(
             (suggestion) => Padding(
@@ -3366,7 +3238,8 @@ class _VenueMapViewState extends State<VenueMapView> {
                       : NotificationListener<ScrollNotification>(
                           onNotification: (notification) {
                             final metrics = notification.metrics;
-                            if (metrics.maxScrollExtent > 0 &&
+                            if (!_hasActiveFilters &&
+                                metrics.maxScrollExtent > 0 &&
                                 metrics.pixels >=
                                     metrics.maxScrollExtent - 420) {
                               widget.onLoadMoreVenues?.call();
@@ -3483,7 +3356,7 @@ class _VenueMapViewState extends State<VenueMapView> {
         ),
       );
     }
-    if (!widget.hasMoreVenues) {
+    if (_hasActiveFilters || !widget.hasMoreVenues) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 18),
         child: Center(

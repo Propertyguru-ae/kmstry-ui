@@ -61,6 +61,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
   LatLng? _lastResolvedCenter;
   LatLng? _lastLoadedCenter;
   String? _browseKeyword;
+  String? _browseCategory;
   String? _lastLoadedKeyword;
   int _venueLoadToken = 0;
   int _nearbyPage = 1;
@@ -74,6 +75,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
 
   Future<void> _loadNearbyVenues(LatLng center, {int attempt = 1}) async {
     final keyword = _browseKeyword;
+    final category = _browseCategory;
     final last = _lastLoadedCenter;
     if (last != null &&
         _listVenues.isNotEmpty &&
@@ -83,7 +85,10 @@ class _VenueHomePageState extends State<VenueHomePage> {
     }
 
     final token = ++_venueLoadToken;
-    setState(() => _loadingVenues = _listVenues.isEmpty);
+    setState(() {
+      _loadingVenues = true;
+      _loadingMoreVenues = false;
+    });
     try {
       final response = await _venueRepository.getNearbyVenues(
         latitude: center.latitude,
@@ -91,6 +96,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
         page: 1,
         pageSize: _nearbyPageSize,
         keyword: keyword,
+        category: category,
       );
       if (!mounted || token != _venueLoadToken) return;
 
@@ -117,6 +123,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
           latitude: center.latitude,
           longitude: center.longitude,
           keyword: keyword,
+          category: category,
         );
         if (!mounted || token != _venueLoadToken) return;
         setState(() {
@@ -152,6 +159,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
   Future<void> _loadMoreNearbyVenues() async {
     final center = _lastLoadedCenter ?? _lastResolvedCenter;
     final keyword = _browseKeyword;
+    final category = _browseCategory;
     if (center == null ||
         _loadingVenues ||
         _loadingMoreVenues ||
@@ -170,6 +178,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
         page: nextPage,
         pageSize: _nearbyPageSize,
         keyword: keyword,
+        category: category,
       );
       if (!mounted || token != _venueLoadToken) return;
 
@@ -206,15 +215,27 @@ class _VenueHomePageState extends State<VenueHomePage> {
   String _normalizedKeyword(String? keyword) =>
       keyword?.trim().toLowerCase() ?? '';
 
-  void _handleBrowseKeywordChanged(String? keyword) {
+  void _handleBrowseChanged({
+    String? keyword,
+    String? category,
+    LatLng? center,
+  }) {
+    // The default discovery grid already covers restaurants and supports
+    // pagination. Keep that coverage when filtering it to restaurants.
+    if (category == 'restaurant') category = null;
     final normalized = _normalizedKeyword(keyword);
-    if (_normalizedKeyword(_browseKeyword) == normalized) return;
-    _browseKeyword = normalized.isEmpty ? null : keyword!.trim();
-    _lastLoadedCenter = null;
-    final center = _lastResolvedCenter;
-    if (center != null) {
-      _loadNearbyVenues(center);
+    final changed =
+        _normalizedKeyword(_browseKeyword) != normalized ||
+        _browseCategory != category;
+    if (!changed && center == null) return;
+    if (center != null) _lastResolvedCenter = center;
+    if (changed) {
+      _browseKeyword = normalized.isEmpty ? null : keyword!.trim();
+      _browseCategory = category;
+      _lastLoadedCenter = null;
     }
+    final target = _lastResolvedCenter;
+    if (target != null) _loadNearbyVenues(target);
   }
 
   List<Venue> _dedupeVenues(List<Venue> venues) {
@@ -412,7 +433,7 @@ class _VenueHomePageState extends State<VenueHomePage> {
             loadingMoreVenues: _loadingMoreVenues,
             hasMoreVenues: _hasMoreVenues,
             onLoadMoreVenues: _loadMoreNearbyVenues,
-            onBrowseKeywordChanged: _handleBrowseKeywordChanged,
+            onBrowseChanged: _handleBrowseChanged,
             selectedVenueId: _selectedVenueId,
             onVenueTap: _selectVenue,
           ),

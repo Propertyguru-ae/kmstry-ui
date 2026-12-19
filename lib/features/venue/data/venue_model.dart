@@ -303,7 +303,7 @@ class Venue {
     return false;
   }
 
-  /// Prefer non-null check-in fields from [other] when this venue has gaps.
+  /// Fill missing card and filter fields from another row for the same place.
   Venue mergeCheckinFieldsFrom(Venue other) {
     return Venue(
       id: id,
@@ -324,13 +324,19 @@ class Venue {
       checkinCountActive: checkinCountActive ?? other.checkinCountActive,
       checkinCountMale: checkinCountMale ?? other.checkinCountMale,
       checkinCountFemale: checkinCountFemale ?? other.checkinCountFemale,
-      eventSummary: eventSummary,
-      verificationLevel: verificationLevel,
-      distanceMeters: distanceMeters,
-      openNow: openNow,
-      rating: rating,
+      eventSummary: eventSummary ?? other.eventSummary,
+      verificationLevel: verificationLevel ?? other.verificationLevel,
+      distanceMeters: distanceMeters ?? other.distanceMeters,
+      openNow: openNow ?? other.openNow,
+      rating: rating ?? other.rating,
       ratingCount: ratingCount ?? other.ratingCount,
-      types: types,
+      // Marker rows can carry a DB category while discovery has Google's
+      // secondary types. Retain both when reconciling the same place.
+      types: {
+        ...types,
+        ...other.types,
+        if (other.type != type) other.type,
+      }.toList(),
       description: description ?? other.description,
       photos: photos.isNotEmpty ? photos : other.photos,
       openingHours: openingHours ?? other.openingHours,

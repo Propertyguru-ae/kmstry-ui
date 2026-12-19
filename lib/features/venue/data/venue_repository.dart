@@ -134,6 +134,7 @@ class VenueRepository {
     int page = 1,
     int pageSize = 50,
     String? keyword,
+    String? category,
   }) async {
     final token = await SecureStorage.getAccessToken();
     final headers = token == null
@@ -142,12 +143,15 @@ class VenueRepository {
 
     final normalizedPage = page < 1 ? 1 : page;
     final normalizedPageSize = pageSize.clamp(1, 50);
+    final categoryPart = category == null
+        ? ''
+        : '&category=${Uri.encodeQueryComponent(category)}';
     final q = keyword?.trim();
     final keywordPart = q != null && q.isNotEmpty
         ? '&keyword=${Uri.encodeQueryComponent(q)}'
         : '';
     final path =
-        '/venues/discover?latitude=$latitude&longitude=$longitude&page=$normalizedPage&pageSize=$normalizedPageSize$keywordPart';
+        '/venues/discover?latitude=$latitude&longitude=$longitude&page=$normalizedPage&pageSize=$normalizedPageSize$keywordPart$categoryPart';
 
     final data = await _api.get(path, headers: headers);
 
@@ -181,13 +185,25 @@ class VenueRepository {
   Future<List<PlaceSuggestion>> searchPlaceSuggestions({
     required String input,
     String language = 'en',
+    double? latitude,
+    double? longitude,
   }) async {
+    if (input.trim().runes.length < 2) return const [];
     final token = await SecureStorage.getAccessToken();
     final headers = token == null
         ? const <String, String>{}
         : <String, String>{'Authorization': 'Bearer $token'};
-    final path =
-        '/venues/places/autocomplete?input=${Uri.encodeQueryComponent(input)}&language=${Uri.encodeQueryComponent(language)}';
+    final path = Uri(
+      path: '/venues/places/autocomplete',
+      queryParameters: {
+        'input': input.trim(),
+        'language': language,
+        if (latitude != null && longitude != null) ...{
+          'latitude': latitude.toStringAsFixed(3),
+          'longitude': longitude.toStringAsFixed(3),
+        },
+      },
+    ).toString();
 
     final data = await _api.get(path, headers: headers);
     final predictions = (data['predictions'] as List? ?? [])
@@ -253,6 +269,7 @@ class VenueRepository {
     int radiusMeters = 3000,
     int limit = 400,
     String? keyword,
+    String? category,
   }) async {
     final token = await SecureStorage.getAccessToken();
     final headers = token == null
@@ -261,12 +278,15 @@ class VenueRepository {
 
     final normalizedLimit = limit.clamp(1, 1000);
     final normalizedRadius = radiusMeters < 1 ? 3000 : radiusMeters;
+    final categoryPart = category == null
+        ? ''
+        : '&category=${Uri.encodeQueryComponent(category)}';
     final q = keyword?.trim();
     final hasKeyword = q != null && q.isNotEmpty;
 
     final candidatePaths = <String>[
-      '/venues/map-markers?latitude=$latitude&longitude=$longitude&radiusMeters=$normalizedRadius&limit=$normalizedLimit${hasKeyword ? '&keyword=${Uri.encodeQueryComponent(q)}' : ''}',
-      '/venues/map-markers?lat=$latitude&lng=$longitude&radiusMeters=$normalizedRadius&limit=$normalizedLimit${hasKeyword ? '&keyword=${Uri.encodeQueryComponent(q)}' : ''}',
+      '/venues/map-markers?latitude=$latitude&longitude=$longitude&radiusMeters=$normalizedRadius&limit=$normalizedLimit$categoryPart${hasKeyword ? '&keyword=${Uri.encodeQueryComponent(q)}' : ''}',
+      '/venues/map-markers?lat=$latitude&lng=$longitude&radiusMeters=$normalizedRadius&limit=$normalizedLimit$categoryPart${hasKeyword ? '&keyword=${Uri.encodeQueryComponent(q)}' : ''}',
     ];
 
     Object? lastError;
